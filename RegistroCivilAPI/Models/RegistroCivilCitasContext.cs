@@ -24,6 +24,7 @@ public partial class RegistroCivilCitasContext : DbContext
     public virtual DbSet<AvisoGlobal> AvisosGlobales { get; set; }
     public virtual DbSet<RegistroAcceso> RegistroAccesos { get; set; }
     public virtual DbSet<ConfiguracionAgenda> ConfiguracionAgendas { get; set; }
+    public virtual DbSet<IpBloqueada> IpsBloqueadas { get; set; }
 
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
     {
@@ -228,6 +229,25 @@ public partial class RegistroCivilCitasContext : DbContext
             entity.Property(e => e.Id).HasColumnName("id");
             entity.Property(e => e.FechaInicio).HasColumnType("date").HasColumnName("fecha_inicio");
             entity.Property(e => e.FechaFin).HasColumnType("date").HasColumnName("fecha_fin");
+        });
+        modelBuilder.Entity<IpBloqueada>(entity =>
+        {
+            entity.HasKey(e => e.IdBloqueo).HasName("PK_Ips_Bloqueadas");
+            entity.ToTable("Ips_Bloqueadas");
+            entity.Property(e => e.IdBloqueo).HasColumnName("id_bloqueo");
+            entity.Property(e => e.IpOrigen).HasMaxLength(50).IsUnicode(false).HasColumnName("ip_origen");
+            entity.Property(e => e.IdSede).HasColumnName("id_sede");
+            entity.Property(e => e.Motivo).HasMaxLength(255).IsUnicode(false).HasColumnName("motivo");
+            entity.Property(e => e.BloqueadoPor).HasMaxLength(50).IsUnicode(false).HasColumnName("bloqueado_por");
+            entity.Property(e => e.FechaBloqueo).HasColumnType("datetime").HasColumnName("fecha_bloqueo");
+            entity.Property(e => e.FechaExpiracion).HasColumnType("datetime").HasColumnName("fecha_expiracion");
+            entity.Property(e => e.Activo).HasDefaultValue(true).HasColumnName("activo");
+            entity.Property(e => e.FechaDesbloqueo).HasColumnType("datetime").HasColumnName("fecha_desbloqueo");
+            entity.Property(e => e.DesbloqueadoPor).HasMaxLength(50).IsUnicode(false).HasColumnName("desbloqueado_por");
+            entity.HasOne(d => d.IdSedeNavigation).WithMany()
+                .HasForeignKey(d => d.IdSede)
+                .OnDelete(DeleteBehavior.ClientSetNull)
+                .HasConstraintName("FK_Ips_Bloqueadas_Sedes");
         });
         OnModelCreatingPartial(modelBuilder);
 

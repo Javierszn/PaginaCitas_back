@@ -130,7 +130,7 @@ namespace RegistroCivilAPI.Controllers
             var jsonString = await response.Content.ReadAsStringAsync();
             using var captchaDocument = JsonDocument.Parse(jsonString);
             if (!captchaDocument.RootElement.TryGetProperty("success", out var captchaSuccess) || captchaSuccess.ValueKind != JsonValueKind.True)
-                return BadRequest(new { mensaje = "Validación reCAPTCHA fallida. Bot detectado." });
+                return BadRequest(new { mensaje = "Por favor, complete la verificación de seguridad reCAPTCHA para continuar." });
 
             string username = dto.Username.Trim();
             string tipo = dto.Tipo.Trim();

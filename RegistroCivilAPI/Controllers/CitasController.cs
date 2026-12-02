@@ -140,7 +140,15 @@ namespace RegistroCivilAPI.Controllers
         public async Task<ActionResult> AgendarCita([FromBody] CitaDTO solicitud)
         {
             if (!await ValidarReCaptcha(solicitud.CaptchaToken))
-                return BadRequest(new { mensaje = "Verificación de seguridad fallida. Por favor, complete el Captcha." });
+                return BadRequest(new { mensaje = "Por favor, complete la verificación de seguridad reCAPTCHA para continuar." });
+
+            string ipCliente = SeguridadValidacionHelper.NormalizarIp(HttpContext.Connection.RemoteIpAddress?.ToString());
+            var bloqueoIp = await SeguridadValidacionHelper.ObtenerBloqueoActivoAsync(_context, ipCliente, solicitud.IdSede);
+            if (bloqueoIp != null)
+                return StatusCode(StatusCodes.Status403Forbidden, new
+                {
+                    mensaje = $"Esta conexión tiene una restricción temporal para agendar citas hasta el {bloqueoIp.FechaExpiracion:dd/MM/yyyy HH:mm} hrs. Motivo: {bloqueoIp.Motivo}."
+                });
 
             DateTime horaMexicoActual = DateTime.UtcNow.AddHours(-6);
             if (solicitud.FechaHora <= horaMexicoActual)
@@ -152,6 +160,7 @@ namespace RegistroCivilAPI.Controllers
             string correoDestino = solicitud.Correo.Trim();
             if (correoDestino.Length > 100)
                 return BadRequest(new { mensaje = "El correo electrónico no puede superar los 100 caracteres." });
+            string correoNormalizado = SeguridadValidacionHelper.NormalizarCorreo(correoDestino);
 
             await AutoActualizarInasistenciasAsync();
 
@@ -162,8 +171,10 @@ namespace RegistroCivilAPI.Controllers
                 string nombreBuscado = string.IsNullOrWhiteSpace(solicitud.Nombre) ? null : solicitud.Nombre.Trim();
                 string telLimpio = new string((solicitud.Telefono ?? string.Empty).Where(char.IsDigit).ToArray());
 
-                if (telLimpio.Length != 10)
-                    return BadRequest(new { mensaje = "El teléfono debe contener exactamente 10 dígitos." });
+                // El portal envía la lada internacional junto con los 10 dígitos nacionales.
+                // Se aceptan también los teléfonos locales de 10 dígitos guardados por versiones anteriores.
+                if (telLimpio.Length < 10 || telLimpio.Length > 15)
+                    return BadRequest(new { mensaje = "El teléfono debe incluir 10 dígitos nacionales y su lada, con un máximo de 15 dígitos." });
 
                 if (string.IsNullOrWhiteSpace(curpBuscado) && string.IsNullOrWhiteSpace(nombreBuscado))
                     return BadRequest(new { mensaje = "Debe proporcionar la CURP o el nombre completo para identificar a la persona." });
@@ -241,6 +252,17 @@ namespace RegistroCivilAPI.Controllers
                 if (telefonoYaTieneEsteTramiteActivo)
                     return BadRequest(new { mensaje = "Este teléfono ya tiene una cita activa para este trámite. Debe resolverse antes de reservar otra." });
 
+                var correosMismoTramiteActivos = await _context.Citas
+                    .Where(c =>
+                        c.IdTramite == solicitud.IdTramite &&
+                        SeguridadValidacionHelper.EstatusActivos.Contains(c.Estatus) &&
+                        c.IdCiudadanoNavigation.Correo != null)
+                    .Select(c => c.IdCiudadanoNavigation.Correo!)
+                    .ToListAsync();
+
+                if (correosMismoTramiteActivos.Any(m => SeguridadValidacionHelper.NormalizarCorreo(m) == correoNormalizado))
+                    return BadRequest(new { mensaje = "Este correo electrónico ya tiene una cita activa para este trámite. Debe resolverse antes de reservar otra." });
+
                 DateTime limiteCastigo = DateTime.UtcNow.AddHours(-6).AddDays(-7);
                 var penalizado = await _context.Citas.AnyAsync(c => c.IdCiudadano == ciudadano.IdCiudadano && c.Estatus == "NO_ASISTIO" && c.FechaHoraInicio >= limiteCastigo);
                 if (penalizado)
@@ -295,6 +317,21 @@ namespace RegistroCivilAPI.Controllers
                         return BadRequest(new { mensaje = "Este teléfono ya tiene una cita activa en ese día y horario, aunque sea para otro trámite o sede." });
                     }
 
+                    var correosEnEseBloque = await _context.Citas
+                        .Where(c =>
+                            c.FechaHoraInicio >= inicioDia && c.FechaHoraInicio < finDia &&
+                            c.FechaHoraInicio < fechaFin && c.FechaHoraFin > solicitud.FechaHora &&
+                            SeguridadValidacionHelper.EstatusActivos.Contains(c.Estatus) &&
+                            c.IdCiudadanoNavigation.Correo != null)
+                        .Select(c => c.IdCiudadanoNavigation.Correo!)
+                        .ToListAsync();
+
+                    if (correosEnEseBloque.Any(m => SeguridadValidacionHelper.NormalizarCorreo(m) == correoNormalizado))
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest(new { mensaje = "Este correo electrónico ya tiene una cita activa en ese día y horario, aunque sea para otro trámite o sede." });
+                    }
+
                     bool solapada = await _context.Citas.AnyAsync(c =>
                         c.IdSede == solicitud.IdSede &&
                         c.IdTramite == solicitud.IdTramite &&
@@ -321,7 +358,7 @@ namespace RegistroCivilAPI.Controllers
                     }
 
                     folio = Guid.NewGuid().ToString().Substring(0, 8);
-                    string ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "Desconocida";
+                    string ip = ipCliente;
 
                     await _context.Database.ExecuteSqlRawAsync(
                         "INSERT INTO Citas (id_cita, id_ciudadano, id_tramite, id_sede, fecha_hora_inicio, fecha_hora_fin, estatus, ip_origen, navegador, sistema_operativo) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, 'PROGRAMADA', {6}, {7}, {8})",
@@ -358,7 +395,7 @@ namespace RegistroCivilAPI.Controllers
         public async Task<ActionResult> ObtenerCita(string folio, [FromQuery] string captchaToken)
         {
             if (!await ValidarReCaptcha(captchaToken))
-                return BadRequest(new { mensaje = "Verificación de seguridad fallida. Complete el Captcha." });
+                return BadRequest(new { mensaje = "Por favor, complete la verificación de seguridad reCAPTCHA para continuar." });
 
             await AutoActualizarInasistenciasAsync();
 
@@ -456,6 +493,15 @@ namespace RegistroCivilAPI.Controllers
                 .FirstOrDefaultAsync(c => c.IdCita == folio);
 
             if (cita == null) return NotFound(new { mensaje = "Cita no encontrada." });
+
+            string ipCliente = SeguridadValidacionHelper.NormalizarIp(HttpContext.Connection.RemoteIpAddress?.ToString());
+            var bloqueoIp = await SeguridadValidacionHelper.ObtenerBloqueoActivoAsync(_context, ipCliente, cita.IdSede);
+            if (bloqueoIp != null)
+                return StatusCode(StatusCodes.Status403Forbidden, new
+                {
+                    mensaje = $"Esta conexión tiene una restricción temporal para modificar citas hasta el {bloqueoIp.FechaExpiracion:dd/MM/yyyy HH:mm} hrs. Motivo: {bloqueoIp.Motivo}."
+                });
+
             bool esCierreInstitucional = cita.Estatus == "CANCELADA_INHABIL" && cita.FechaLimiteResolucionInhabil > DateTime.UtcNow.AddHours(-6);
             if ((!esCierreInstitucional && cita.Estatus != "PROGRAMADA") || cita.Estatus == "ATENDIDA" || cita.Estatus == "NO_ASISTIO" || cita.Estatus == "CANCELADA" || cita.Estatus == "PRESENCIAL_PENDIENTE" || cita.Estatus == "REPROGRAMADA")
                 return BadRequest(new { mensaje = "Esta cita no puede reagendarse con su estatus actual: " + cita.Estatus });
@@ -517,6 +563,26 @@ namespace RegistroCivilAPI.Controllers
                 {
                     await transaction.RollbackAsync();
                     return Conflict(new { mensaje = "Este teléfono ya tiene una cita activa en ese día y horario, aunque sea para otro trámite o sede." });
+                }
+
+                string correoReagendarNorm = SeguridadValidacionHelper.NormalizarCorreo(cita.IdCiudadanoNavigation.Correo);
+                if (!string.IsNullOrEmpty(correoReagendarNorm))
+                {
+                    var correosEnNuevoHorario = await _context.Citas
+                        .Where(c =>
+                            c.IdCita != folio &&
+                            c.FechaHoraInicio >= inicioDiaNuevo && c.FechaHoraInicio < finDiaNuevo &&
+                            c.FechaHoraInicio < nuevaFechaFin && c.FechaHoraFin > dto.NuevaFechaHora &&
+                            SeguridadValidacionHelper.EstatusActivos.Contains(c.Estatus) &&
+                            c.IdCiudadanoNavigation.Correo != null)
+                        .Select(c => c.IdCiudadanoNavigation.Correo!)
+                        .ToListAsync();
+
+                    if (correosEnNuevoHorario.Any(m => SeguridadValidacionHelper.NormalizarCorreo(m) == correoReagendarNorm))
+                    {
+                        await transaction.RollbackAsync();
+                        return Conflict(new { mensaje = "Este correo electrónico ya tiene una cita activa en ese día y horario, aunque sea para otro trámite o sede." });
+                    }
                 }
 
                 cita.FechaHoraInicio = dto.NuevaFechaHora;
@@ -695,12 +761,27 @@ namespace RegistroCivilAPI.Controllers
             if (string.IsNullOrEmpty(token)) return false;
 
             var secret = _config["RecaptchaSettings:SecretKey"];
+            if (string.IsNullOrWhiteSpace(secret))
+            {
+                Console.WriteLine("[reCAPTCHA] Falta configurar RecaptchaSettings:SecretKey.");
+                return false;
+            }
 
             var client = _httpClientFactory.CreateClient();
-            var response = await client.PostAsync($"https://www.google.com/recaptcha/api/siteverify?secret={secret}&response={token}", null);
+            var content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["secret"] = secret,
+                ["response"] = token
+            });
+            var response = await client.PostAsync("https://www.google.com/recaptcha/api/siteverify", content);
             var json = await response.Content.ReadAsStringAsync();
             using var doc = System.Text.Json.JsonDocument.Parse(json);
-            return doc.RootElement.GetProperty("success").GetBoolean();
+            bool ok = doc.RootElement.TryGetProperty("success", out var prop) && prop.GetBoolean();
+            if (!ok)
+            {
+                Console.WriteLine($"[reCAPTCHA] Google rechazó validación: {json}");
+            }
+            return ok;
         }
     }
 

@@ -16,6 +16,17 @@ public sealed class CitasEstadoBackgroundService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        try
+        {
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var context = scope.ServiceProvider.GetRequiredService<RegistroCivilCitasContext>();
+            await SeguridadValidacionHelper.EnsureIpsTableAsync(context, stoppingToken);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "No se pudo verificar la tabla de bloqueo temporal de IPs al iniciar.");
+        }
+
         using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
         await ActualizarEstadosCitasAsync(stoppingToken);
 
@@ -38,6 +49,8 @@ public sealed class CitasEstadoBackgroundService : BackgroundService
             await context.Database.ExecuteSqlRawAsync(
                 "UPDATE Citas SET estatus = 'CANCELADA' WHERE estatus IN ('CANCELADA_INHABIL', 'PRESENCIAL_PENDIENTE') AND fecha_limite_resolucion_inhabil < {0}",
                 new object[] { ahoraMexico }, stoppingToken);
+
+            await SeguridadValidacionHelper.ExpirarBloqueosIpAsync(context, stoppingToken);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
