@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using RegistroCivilAPI.Models;
+using RegistroCivilAPI.Services;
 using System;
 using System.Linq;
 using System.Threading.Tasks;
@@ -27,7 +28,9 @@ namespace RegistroCivilAPI.Controllers
         {
             var query = _context.BitacoraAuditoria
                 .Include(b => b.IdUsuarioInternoNavigation)
-                .AsQueryable(); 
+                // El cierre ya resume los folios afectados. Conservar el detalle para validar reversiones.
+                .Where(b => b.TablaAfectada != "Citas" || b.AccionRealizada != "UPDATE" ||
+                    b.ValorNuevo == null || !EF.Functions.Like(b.ValorNuevo, "Estatus: CANCELADA[_]INHABIL;%")); 
 
             var rol = User.FindFirst(ClaimTypes.Role)?.Value;
             var sedeUsuario = User.FindFirst("SedeId")?.Value;
@@ -67,7 +70,7 @@ namespace RegistroCivilAPI.Controllers
             int registrosASaltar = (pagina - 1) * registrosPorPagina;
 
             var registros = await query
-                .OrderByDescending(b => b.FechaCambio) 
+                .OrderByDescending(b => b.FechaCambio).ThenByDescending(b => b.IdBitacora)
                 .Skip(registrosASaltar)
                 .Take(registrosPorPagina)
                 .Select(b => new {
@@ -135,6 +138,13 @@ namespace RegistroCivilAPI.Controllers
                     .GroupBy(b => b.RegistroId)
                     .Select(grupo => new { RegistroId = grupo.Key, IdBitacora = grupo.Max(b => b.IdBitacora) })
                     .ToDictionaryAsync(x => x.RegistroId, x => x.IdBitacora);
+            var dias = await _context.DiasInhabiles.AsNoTracking().Where(d => d.IdSede == null).ToListAsync();
+            var altas = await _context.BitacoraAuditoria.AsNoTracking()
+                .Where(b => b.TablaAfectada == "Dias_Inhabiles" && b.AccionRealizada == "INSERT")
+                .Select(b => new { b.RegistroId, b.IdBitacora }).ToListAsync();
+            var abiertosParaReversion = dias.Where(d => d.FechaBloqueada >= DateOnly.FromDateTime(DateTime.UtcNow.AddHours(-6)))
+                .Select(d => altas.Where(b => b.RegistroId == d.FechaBloqueada.ToString("yyyy-MM-dd"))
+                    .Select(b => b.IdBitacora).DefaultIfEmpty().Max()).ToHashSet();
             var registrosConPermisoDeshacer = registros.Select(r => new
             {
                 r.idBitacora,
@@ -145,7 +155,8 @@ namespace RegistroCivilAPI.Controllers
                 r.valorAnterior,
                 valorNuevo = FormatearValorNuevo(r.tabla, r.registroId, r.valorNuevo, usuariosLegacy, rolesLegacy, sedesLegacy),
                 r.fecha,
-                puedeDeshacer = r.tabla == "Citas" && r.accion == "UPDATE" &&
+                puedeDeshacer = (User.IsInRole("Super Administrador") && abiertosParaReversion.Contains(r.idBitacora)) ||
+                    r.valorNuevo?.StartsWith("Estatus: CANCELADA_INHABIL") != true && r.tabla == "Citas" && r.accion == "UPDATE" &&
                     r.valorNuevo?.Contains("(RESTAURADO)", StringComparison.OrdinalIgnoreCase) != true &&
                     ultimoMovimientoPorCita.TryGetValue(r.registroId, out var ultimoId) && ultimoId == r.idBitacora
             }).ToList();
@@ -229,6 +240,25 @@ namespace RegistroCivilAPI.Controllers
             var log = await _context.BitacoraAuditoria.FindAsync(idBitacora);
             if (log == null) return NotFound(new { mensaje = "Registro no encontrado." });
 
+            if (log.TablaAfectada == "Dias_Inhabiles" && log.AccionRealizada == "INSERT")
+            {
+                if (!User.IsInRole("Super Administrador")) return Forbid();
+                if (!DateOnly.TryParse(log.RegistroId, out var fecha) || fecha < DateOnly.FromDateTime(DateTime.UtcNow.AddHours(-6)))
+                    return Conflict(new { mensaje = "La fecha ya no se puede habilitar." });
+                await using var tx = await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+                var dia = await _context.DiasInhabiles.SingleOrDefaultAsync(d => d.FechaBloqueada == fecha && d.IdSede == null);
+                if (dia == null || await _context.BitacoraAuditoria.AnyAsync(b => b.TablaAfectada == "Dias_Inhabiles" &&
+                    b.AccionRealizada == "INSERT" && b.RegistroId == log.RegistroId && b.IdBitacora > idBitacora))
+                    return Conflict(new { mensaje = "El cierre cambió. Actualice la bitácora." });
+                _context.DiasInhabiles.Remove(dia);
+                _context.BitacoraAuditoria.Add(await BitacoraHelper.CrearAsync(User, _context, "Dias_Inhabiles", "DELETE",
+                    log.RegistroId, dia.Motivo, "Fecha habilitada desde la bitácora"));
+                await _context.SaveChangesAsync();
+                await tx.CommitAsync();
+                return Ok(new { mensaje = "Se retiró el cierre. Las citas previamente canceladas requieren seguimiento." });
+            }
+            if (log.ValorNuevo?.StartsWith("Estatus: CANCELADA_INHABIL") == true)
+                return Conflict(new { mensaje = "Gestione el cierre desde el registro del día inhábil." });
             if (log.TablaAfectada == "Citas" && log.AccionRealizada == "UPDATE")
             {
                 var cita = await _context.Citas.FirstOrDefaultAsync(c => c.IdCita == log.RegistroId);

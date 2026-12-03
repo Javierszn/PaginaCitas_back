@@ -61,79 +61,62 @@ namespace RegistroCivilAPI.Controllers
         }
 
         [HttpGet("Horarios")]
-        public async Task<ActionResult<IEnumerable<string>>> ObtenerHorariosDisponibles(int idSede, int idTramite, [FromQuery] string fecha)
+        public async Task<ActionResult<IEnumerable<string>>> ObtenerHorariosDisponibles(int idSede, int idTramite, [FromQuery] string fecha, string? folioReagendar = null)
         {
             await AutoActualizarInasistenciasAsync();
 
             if (!DateTime.TryParse(fecha, out DateTime fechaCita))
                 return BadRequest("Formato de fecha inválido.");
 
-            DateTime hoyMexicoFecha = DateTime.UtcNow.AddHours(-6).Date;
-            if (fechaCita.Date < hoyMexicoFecha) return Ok(new List<string>());
+            var slots = await Disponibles(idSede, idTramite, fechaCita.Date, folioReagendar);
+            return Ok(slots.Select(h => h.ToString("HH:mm")).ToList());
+        }
 
-            var config = await _context.ConfiguracionAgendas.FirstOrDefaultAsync(c => c.Id == 1);
-            if (config != null)
-            {
-                if (fechaCita.Date < config.FechaInicio.Date || fechaCita.Date > config.FechaFin.Date)
-                    return Ok(new List<string>());
-            }
+        private async Task<List<DateTime>> Disponibles(int idSede, int idTramite, DateTime fechaCita, string? excluir = null)
+        {
+            DateTime hoyMexicoFecha = DateTime.UtcNow.AddHours(-6).Date;
+            if (fechaCita.Date < hoyMexicoFecha) return [];
 
             var inhabil = await _context.DiasInhabiles.AnyAsync(d => d.FechaBloqueada == DateOnly.FromDateTime(fechaCita) && (d.IdSede == idSede || d.IdSede == null));
-            if (inhabil) return Ok(new List<string>());
+            if (inhabil) return [];
 
             byte diaSemana = (byte)(fechaCita.DayOfWeek == DayOfWeek.Sunday ? 7 : (int)fechaCita.DayOfWeek);
             var horarioSede = await _context.HorariosSedes.FirstOrDefaultAsync(h => h.IdSede == idSede && h.DiaSemana == diaSemana);
-            if (horarioSede == null) return Ok(new List<string>());
+            if (horarioSede == null) return [];
 
-            var tramite = await _context.Tramites.FindAsync(idTramite);
-            if (tramite == null) return BadRequest("Trámite no encontrado");
-            if (tramite.IdSede.HasValue && tramite.IdSede.Value != idSede) return Ok(new List<string>());
+            var tramite = await _context.Tramites.AsNoTracking().SingleOrDefaultAsync(t => t.IdTramite == idTramite);
+            if (tramite?.Activo != true) return [];
+            if (tramite.IdSede.HasValue && tramite.IdSede.Value != idSede) return [];
             if (tramite.IdSede.HasValue && fechaCita.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
-                return Ok(new List<string>());
+                return [];
 
-            if (tramite.FechaInicioPermitida.HasValue && fechaCita.Date < tramite.FechaInicioPermitida.Value.Date)
-                return Ok(new List<string>());
+            var general = await _context.ConfiguracionAgendas.AsNoTracking().FirstOrDefaultAsync(c => c.Id == 1);
+            var desde = tramite.FechaInicioPermitida ?? general?.FechaInicio;
+            var hasta = tramite.FechaFinPermitida ?? general?.FechaFin;
+            if (fechaCita < desde?.Date || fechaCita > hasta?.Date) return [];
 
-            if (tramite.FechaFinPermitida.HasValue && fechaCita.Date > tramite.FechaFinPermitida.Value.Date)
-                return Ok(new List<string>());
-
-            int intervalo = tramite.DuracionMinutos > 0 ? tramite.DuracionMinutos : 30;
-            int limiteDiario = tramite.LimiteDiarioSede > 0 ? tramite.LimiteDiarioSede : 999;
-
-            var cantidadCitasDia = await _context.Citas
-                .CountAsync(c => c.IdSede == idSede && c.IdTramite == idTramite && c.FechaHoraInicio.Date == fechaCita.Date && (c.Estatus == "PROGRAMADA" || c.Estatus == "CONFIRMADA" || c.Estatus == "REPROGRAMADA"));
-
-            if (cantidadCitasDia >= limiteDiario) return Ok(new List<string>());
-
-            var citasOcupadas = await _context.Citas
-                .Where(c => c.IdSede == idSede && c.IdTramite == idTramite && c.FechaHoraInicio < fechaCita.Date.AddDays(1) && c.FechaHoraFin > fechaCita.Date && (c.Estatus == "PROGRAMADA" || c.Estatus == "CONFIRMADA" || c.Estatus == "REPROGRAMADA"))
+            int minutos = tramite.DuracionMinutos > 0 ? tramite.DuracionMinutos : 30;
+            var inicio = fechaCita.Add((tramite.HoraApertura ?? horarioSede.HoraApertura).ToTimeSpan());
+            var cierre = fechaCita.Add((tramite.HoraCierre ?? horarioSede.HoraCierre).ToTimeSpan());
+            var ocupadas = await _context.Citas
+                .Where(c => c.IdSede == idSede && c.IdTramite == idTramite && (excluir == null || c.IdCita != excluir) &&
+                    c.FechaHoraInicio < fechaCita.AddDays(1) && c.FechaHoraFin > fechaCita &&
+                    !c.Estatus.StartsWith("CANCELADA") && c.Estatus != "PRESENCIAL_PENDIENTE")
                 .Select(c => new { c.FechaHoraInicio, c.FechaHoraFin }).ToListAsync();
-
-            var horasDisponibles = new List<string>();
-            TimeOnly horaActual = tramite.HoraApertura ?? horarioSede.HoraApertura;
-            TimeOnly horaCierre = tramite.HoraCierre ?? horarioSede.HoraCierre;
-
-            DateTime horaMexico = DateTime.UtcNow.AddHours(-6);
-            TimeOnly now = TimeOnly.FromDateTime(horaMexico);
-            DateTime hoyMexico = horaMexico.Date;
-
-            while (horaActual < horaCierre)
+            int libres = tramite.LimiteDiarioSede - ocupadas.Count(c => c.FechaHoraInicio >= fechaCita);
+            var ahora = DateTime.UtcNow.AddHours(-6);
+            DateTime? anterior = null;
+            if (!string.IsNullOrWhiteSpace(excluir))
+                anterior = await _context.Citas.Where(c => c.IdCita == excluir && c.IdTramite == idTramite && c.IdSede == idSede)
+                    .Select(c => (DateTime?)c.FechaHoraInicio).SingleOrDefaultAsync();
+            var horarios = new List<DateTime>();
+            for (var hora = inicio; horarios.Count < libres && hora.AddMinutes(minutos) <= cierre; hora = hora.AddMinutes(minutos))
             {
-                if (fechaCita.Date == hoyMexico && horaActual <= now)
-                {
-                    horaActual = horaActual.AddMinutes(intervalo);
-                    continue;
-                }
-                DateTime inicioPropuesto = fechaCita.Date.Add(horaActual.ToTimeSpan());
-                DateTime finPropuesto = inicioPropuesto.AddMinutes(intervalo);
-                bool horarioOcupado = citasOcupadas.Any(c => c.FechaHoraInicio < finPropuesto && c.FechaHoraFin > inicioPropuesto);
-                if (!horarioOcupado)
-                {
-                    horasDisponibles.Add(horaActual.ToString("HH:mm"));
-                }
-                horaActual = horaActual.AddMinutes(intervalo);
+                var fin = hora.AddMinutes(minutos);
+                if (hora != anterior && hora > ahora && !ocupadas.Any(c => c.FechaHoraInicio < fin && c.FechaHoraFin > hora))
+                    horarios.Add(hora);
             }
-            return Ok(horasDisponibles);
+            return horarios;
         }
 
         [HttpPost]
@@ -284,13 +267,8 @@ namespace RegistroCivilAPI.Controllers
                 if (string.Equals(tramiteEntity.NombreTramite, "CURP BIOMÉTRICA", StringComparison.OrdinalIgnoreCase) && solicitud.FechaHora.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
                     return BadRequest(new { mensaje = "La CURP Biométrica solo se atiende de lunes a viernes." });
 
-                if (tramiteEntity.HoraApertura.HasValue && tramiteEntity.HoraCierre.HasValue)
-                {
-                    TimeOnly horaInicio = TimeOnly.FromDateTime(solicitud.FechaHora);
-                    TimeOnly horaFinSolicitada = horaInicio.AddMinutes(tramiteEntity.DuracionMinutos > 0 ? tramiteEntity.DuracionMinutos : 30);
-                    if (horaInicio < tramiteEntity.HoraApertura.Value || horaFinSolicitada > tramiteEntity.HoraCierre.Value)
-                        return BadRequest(new { mensaje = "El horario seleccionado está fuera del horario de atención para este trámite." });
-                }
+                if (!(await Disponibles(solicitud.IdSede, solicitud.IdTramite, solicitud.FechaHora.Date)).Contains(solicitud.FechaHora))
+                    return Conflict(new { mensaje = "Horario sin disponibilidad. Actualice los horarios y seleccione otro." });
 
                 int duracion = tramiteEntity.DuracionMinutos > 0 ? tramiteEntity.DuracionMinutos : 30;
                 DateTime fechaFin = solicitud.FechaHora.AddMinutes(duracion);
@@ -419,6 +397,9 @@ namespace RegistroCivilAPI.Controllers
                 requisitos = cita.IdTramiteNavigation.Requisitos,
                 costo = cita.IdTramiteNavigation.Costo,
                 duracion = cita.IdTramiteNavigation.DuracionMinutos,
+                cita.IdTramiteNavigation.FechaInicioPermitida,
+                cita.IdTramiteNavigation.FechaFinPermitida,
+                cita.IdTramiteNavigation.LimiteDiarioSede,
                 idSede = cita.IdSede,
                 sede = cita.IdSedeNavigation.Nombre,
                 direccion = cita.IdSedeNavigation.Direccion,
@@ -514,12 +495,15 @@ namespace RegistroCivilAPI.Controllers
             if (!esCierreInstitucional && cita.FechaHoraInicio - horaMexicoActual < TimeSpan.FromHours(2))
                 return BadRequest(new { mensaje = "Solo se puede reprogramar una cita con al menos 2 horas de anticipación." });
 
-            int duracion = cita.IdTramiteNavigation.DuracionMinutos > 0 ? cita.IdTramiteNavigation.DuracionMinutos : 30;
-            DateTime nuevaFechaFin = dto.NuevaFechaHora.AddMinutes(duracion);
+
 
             await using var transaction = await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
             try
             {
+                await _context.Entry(cita.IdTramiteNavigation).ReloadAsync();
+                var nuevaFechaFin = dto.NuevaFechaHora.AddMinutes(cita.IdTramiteNavigation.DuracionMinutos > 0 ? cita.IdTramiteNavigation.DuracionMinutos : 30);
+                if (!(await Disponibles(cita.IdSede, cita.IdTramite, dto.NuevaFechaHora.Date, folio)).Contains(dto.NuevaFechaHora))
+                    return Conflict(new { mensaje = "El horario ya no está disponible." });
                 bool solapada = await _context.Citas.AnyAsync(c =>
                     c.IdCita != folio &&
                     c.IdSede == cita.IdSede &&
@@ -624,7 +608,6 @@ namespace RegistroCivilAPI.Controllers
                 return StatusCode(403, new { mensaje = "Acceso denegado. No tienes permisos para consultar las citas de otra sede." });
             }
 
-            await AutoActualizarInasistenciasAsync();
             var query = _context.Citas.Include(c => c.IdCiudadanoNavigation).Include(c => c.IdTramiteNavigation).AsQueryable();
             if (idSede > 0) query = query.Where(c => c.IdSede == idSede);
 
@@ -647,10 +630,11 @@ namespace RegistroCivilAPI.Controllers
 
             int totalRegistros = await query.CountAsync();
             int totalPaginas = (int)Math.Ceiling(totalRegistros / (double)registrosPorPagina);
+            pagina = Math.Clamp(pagina, 1, Math.Max(1, totalPaginas));
             int registrosASaltar = (pagina - 1) * registrosPorPagina;
 
             var citas = await query
-                .OrderBy(c => c.FechaHoraInicio)
+                .OrderBy(c => c.FechaHoraInicio).ThenBy(c => c.IdCita)
                 .Skip(registrosASaltar)
                 .Take(registrosPorPagina)
                 .Select(c => new {

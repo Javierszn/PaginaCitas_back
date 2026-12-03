@@ -65,13 +65,20 @@ namespace RegistroCivilAPI.Controllers
 
             var tramites = await _context.Tramites.Where(t => t.IdCategoria == idCategoria && t.IdSede == idSede).ToListAsync();
             if (tramites.Count == 0) return NotFound(new { mensaje = "No existe configuración para esta categoría en la sede seleccionada. Aplique la actualización de base de datos local y vuelva a cargar." });
+            if (dto.DuracionMinutos < 1 || dto.DuracionMinutos > 1440 || dto.LimiteDiario < 0 ||
+                dto.FechaInicio > dto.FechaFin || dto.HoraApertura.HasValue != dto.HoraCierre.HasValue ||
+                dto.HoraApertura >= dto.HoraCierre ||
+                (dto.HoraApertura.HasValue && (dto.HoraCierre.Value - dto.HoraApertura.Value).TotalMinutes < dto.DuracionMinutos))
+                return BadRequest(new { mensaje = "Revise fechas, cupo y horario. Debe caber al menos una cita completa." });
             var primerTramite = tramites.FirstOrDefault();
-            string valorAnterior = $"Sede: {idSede}; Activo: {primerTramite!.Activo}; Duración: {primerTramite.DuracionMinutos}; Precio: {primerTramite.Costo}; Límite: {primerTramite.LimiteDiarioSede}; Desde: {primerTramite.FechaInicioPermitida:yyyy-MM-dd}; Hasta: {primerTramite.FechaFinPermitida:yyyy-MM-dd}";
+            string valorAnterior = $"Sede: {idSede}; Activo: {primerTramite!.Activo}; Duración: {primerTramite.DuracionMinutos}; Precio: {primerTramite.Costo}; Límite: {primerTramite.LimiteDiarioSede}; Horario: {primerTramite.HoraApertura}-{primerTramite.HoraCierre}; Desde: {primerTramite.FechaInicioPermitida:yyyy-MM-dd}; Hasta: {primerTramite.FechaFinPermitida:yyyy-MM-dd}";
 
            
             foreach (var t in tramites)
             {
                 t.DuracionMinutos = dto.DuracionMinutos;
+                t.HoraApertura = dto.HoraApertura;
+                t.HoraCierre = dto.HoraCierre;
                 t.Costo = dto.Costo;
                 t.Activo = dto.Activo;
                 t.LimiteDiarioSede = dto.LimiteDiario;
@@ -79,9 +86,9 @@ namespace RegistroCivilAPI.Controllers
                 t.FechaFinPermitida = dto.FechaFin;       
             }
 
-            _context.BitacoraAuditoria.Add(await BitacoraHelper.CrearAsync(User, _context, "Tramites", "UPDATE", idCategoria.ToString(), valorAnterior, $"Sede: {idSede}; Activo: {dto.Activo}; Duración: {dto.DuracionMinutos}; Precio: {dto.Costo}; Límite: {dto.LimiteDiario}; Desde: {dto.FechaInicio:yyyy-MM-dd}; Hasta: {dto.FechaFin:yyyy-MM-dd}"));
+            _context.BitacoraAuditoria.Add(await BitacoraHelper.CrearAsync(User, _context, "Tramites", "UPDATE", idCategoria.ToString(), valorAnterior, $"Sede: {idSede}; Activo: {dto.Activo}; Duración: {dto.DuracionMinutos}; Precio: {dto.Costo}; Límite: {dto.LimiteDiario}; Horario: {dto.HoraApertura}-{dto.HoraCierre}; Desde: {dto.FechaInicio:yyyy-MM-dd}; Hasta: {dto.FechaFin:yyyy-MM-dd}"));
             await _context.SaveChangesAsync();
-            return Ok(new { mensaje = "Configuración aplicada a los servicios de esta categoría en la sede seleccionada." });
+            return Ok(new { horarioAplicado = true, mensaje = "Configuración aplicada a los servicios de esta categoría en la sede seleccionada." });
         }
     }
 
@@ -90,6 +97,8 @@ namespace RegistroCivilAPI.Controllers
         public int DuracionMinutos { get; set; }
         public decimal Costo { get; set; }
         public bool Activo { get; set; }
+        public TimeOnly? HoraApertura { get; set; }
+        public TimeOnly? HoraCierre { get; set; }
         public int LimiteDiario { get; set; }
         public DateTime? FechaInicio { get; set; }
         public DateTime? FechaFin { get; set; }

@@ -25,11 +25,13 @@ namespace RegistroCivilAPI.Controllers
         }
 
         [HttpGet("ReglasCalendario")]
-        public async Task<ActionResult> GetReglas()
+        public async Task<ActionResult> GetReglas([FromQuery] int? idTramite = null)
         {
             var rango = await _context.ConfiguracionAgendas.FirstOrDefaultAsync(c => c.Id == 1);
             var dias = await _context.DiasInhabiles.Select(d => new { id = d.IdDiaInhabil, fecha = d.FechaBloqueada, motivo = d.Motivo }).ToListAsync();
-            return Ok(new { rango = rango, diasInhabiles = dias });
+            var tramite = await _context.Tramites.AsNoTracking().Where(t => t.IdTramite == idTramite)
+                .Select(t => new { t.FechaInicioPermitida, t.FechaFinPermitida, t.LimiteDiarioSede }).FirstOrDefaultAsync();
+            return Ok(new { rango, diasInhabiles = dias, tramite });
         }
         [Authorize(Roles = "Administrador,Super Administrador")]
         [HttpPut("Rango")]
