@@ -137,10 +137,14 @@ namespace RegistroCivilAPI.Controllers
             if (solicitud.FechaHora <= horaMexicoActual)
                 return BadRequest(new { mensaje = "La fecha y hora seleccionadas ya pasaron. Seleccione un horario futuro." });
 
-            if (string.IsNullOrWhiteSpace(solicitud.Correo) || !System.Net.Mail.MailAddress.TryCreate(solicitud.Correo.Trim(), out _))
+            if (solicitud.Asistida && (!User.IsInRole("Informes-Agendador") ||
+                !int.TryParse(User.FindFirst("id_usuario")?.Value, out var empleado) ||
+                !await _context.UsuariosInternos.AnyAsync(u => u.IdUsuario == empleado && u.Activo == true &&
+                    u.IdRolNavigation.NombreRol == "Informes-Agendador"))) return Forbid();
+            string correoDestino = solicitud.Correo?.Trim() ?? "";
+            if (correoDestino.Length == 0 ? !solicitud.Asistida :
+                !System.Net.Mail.MailAddress.TryCreate(correoDestino, out var mail) || mail.Address != correoDestino || !mail.Host.Contains('.'))
                 return BadRequest(new { mensaje = "Escribe un correo electrónico válido para recibir la confirmación de la cita." });
-
-            string correoDestino = solicitud.Correo.Trim();
             if (correoDestino.Length > 100)
                 return BadRequest(new { mensaje = "El correo electrónico no puede superar los 100 caracteres." });
             string correoNormalizado = SeguridadValidacionHelper.NormalizarCorreo(correoDestino);
@@ -151,7 +155,7 @@ namespace RegistroCivilAPI.Controllers
             {
                 await using var transaction = await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
                 string curpBuscado = string.IsNullOrWhiteSpace(solicitud.Curp) ? null : solicitud.Curp.Trim().ToUpperInvariant();
-                string nombreBuscado = string.IsNullOrWhiteSpace(solicitud.Nombre) ? null : solicitud.Nombre.Trim();
+                string nombreBuscado = CompactarEspaciosNombre(solicitud.Nombre ?? string.Empty);
                 string telLimpio = new string((solicitud.Telefono ?? string.Empty).Where(char.IsDigit).ToArray());
 
                 // El portal envía la lada internacional junto con los 10 dígitos nacionales.
@@ -199,7 +203,7 @@ namespace RegistroCivilAPI.Controllers
                         Nombre = partesNombre.Length > 0 ? partesNombre[0].Substring(0, Math.Min(partesNombre[0].Length, 50)) : "",
                         PrimerApellido = partesNombre.Length > 1 ? partesNombre[1].Substring(0, Math.Min(partesNombre[1].Length, 50)) : "",
                         SegundoApellido = partesNombre.Length > 2 ? string.Join(" ", partesNombre.Skip(2)).Substring(0, Math.Min(string.Join(" ", partesNombre.Skip(2)).Length, 50)) : "",
-                        Correo = solicitud.Correo?.Trim().Substring(0, Math.Min(solicitud.Correo.Trim().Length, 100)),
+                        Correo = correoDestino,
                         Telefono = telLimpio,
                         OrigenRegistro = origenRegistro
                     };
@@ -209,6 +213,14 @@ namespace RegistroCivilAPI.Controllers
                 else
                 {
                     ciudadano.Telefono = telLimpio;
+                    if (correoDestino.Length > 0) ciudadano.Correo = correoDestino;
+                    if (string.IsNullOrWhiteSpace(ciudadano.Nombre) && !string.IsNullOrWhiteSpace(nombreBuscado))
+                    {
+                        var partes = nombreBuscado.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+                        ciudadano.Nombre = new string(partes[0].Take(50).ToArray());
+                        ciudadano.PrimerApellido = new string((partes.ElementAtOrDefault(1) ?? "").Take(50).ToArray());
+                        ciudadano.SegundoApellido = new string((partes.ElementAtOrDefault(2) ?? "").Take(50).ToArray());
+                    }
                 }
 
                 var telefonosParaComparar = ObtenerVariantesTelefono(telLimpio);
@@ -239,11 +251,11 @@ namespace RegistroCivilAPI.Controllers
                     .Where(c =>
                         c.IdTramite == solicitud.IdTramite &&
                         SeguridadValidacionHelper.EstatusActivos.Contains(c.Estatus) &&
-                        c.IdCiudadanoNavigation.Correo != null)
-                    .Select(c => c.IdCiudadanoNavigation.Correo!)
+                        (c.CorreoCita ?? c.IdCiudadanoNavigation.Correo) != null)
+                    .Select(c => (c.CorreoCita ?? c.IdCiudadanoNavigation.Correo)!)
                     .ToListAsync();
 
-                if (correosMismoTramiteActivos.Any(m => SeguridadValidacionHelper.NormalizarCorreo(m) == correoNormalizado))
+                if (correoDestino.Length > 0 && correosMismoTramiteActivos.Any(m => SeguridadValidacionHelper.NormalizarCorreo(m) == correoNormalizado))
                     return BadRequest(new { mensaje = "Este correo electrónico ya tiene una cita activa para este trámite. Debe resolverse antes de reservar otra." });
 
                 DateTime limiteCastigo = DateTime.UtcNow.AddHours(-6).AddDays(-7);
@@ -300,11 +312,11 @@ namespace RegistroCivilAPI.Controllers
                             c.FechaHoraInicio >= inicioDia && c.FechaHoraInicio < finDia &&
                             c.FechaHoraInicio < fechaFin && c.FechaHoraFin > solicitud.FechaHora &&
                             SeguridadValidacionHelper.EstatusActivos.Contains(c.Estatus) &&
-                            c.IdCiudadanoNavigation.Correo != null)
-                        .Select(c => c.IdCiudadanoNavigation.Correo!)
+                            (c.CorreoCita ?? c.IdCiudadanoNavigation.Correo) != null)
+                        .Select(c => (c.CorreoCita ?? c.IdCiudadanoNavigation.Correo)!)
                         .ToListAsync();
 
-                    if (correosEnEseBloque.Any(m => SeguridadValidacionHelper.NormalizarCorreo(m) == correoNormalizado))
+                    if (correoDestino.Length > 0 && correosEnEseBloque.Any(m => SeguridadValidacionHelper.NormalizarCorreo(m) == correoNormalizado))
                     {
                         await transaction.RollbackAsync();
                         return BadRequest(new { mensaje = "Este correo electrónico ya tiene una cita activa en ese día y horario, aunque sea para otro trámite o sede." });
@@ -339,9 +351,14 @@ namespace RegistroCivilAPI.Controllers
                     string ip = ipCliente;
 
                     await _context.Database.ExecuteSqlRawAsync(
-                        "INSERT INTO Citas (id_cita, id_ciudadano, id_tramite, id_sede, fecha_hora_inicio, fecha_hora_fin, estatus, ip_origen, navegador, sistema_operativo) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, 'PROGRAMADA', {6}, {7}, {8})",
-                        folio, ciudadano.IdCiudadano, solicitud.IdTramite, solicitud.IdSede, solicitud.FechaHora, fechaFin, ip, solicitud.Navegador ?? "Desconocido", solicitud.SistemaOperativo ?? "Desconocido");
+                        "INSERT INTO Citas (id_cita, id_ciudadano, id_tramite, id_sede, fecha_hora_inicio, fecha_hora_fin, estatus, ip_origen, navegador, sistema_operativo, correo_cita) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, 'PROGRAMADA', {6}, {7}, {8}, {9})",
+                        folio, ciudadano.IdCiudadano, solicitud.IdTramite, solicitud.IdSede, solicitud.FechaHora, fechaFin, ip, solicitud.Navegador ?? "Desconocido", solicitud.SistemaOperativo ?? "Desconocido", correoDestino);
 
+                    if (solicitud.Asistida)
+                    {
+                        _context.BitacoraAuditoria.Add(await BitacoraHelper.CrearAsync(User, _context, "Citas", "INSERT", folio, null, "Agenda asistida"));
+                    }
+                    await _context.SaveChangesAsync();
                     await transaction.CommitAsync();
                 }
                 catch
@@ -351,15 +368,14 @@ namespace RegistroCivilAPI.Controllers
                 }
 
                 var sedeEntity = await _context.Sedes.FindAsync(solicitud.IdSede);
-                ciudadano.Correo = correoDestino;
-                await _context.SaveChangesAsync();
+
                 string nombreSede = sedeEntity?.Nombre ?? "Oficina del Registro Civil";
                 string requisitosTramite = tramiteEntity.Requisitos ?? "Por favor comuníquese a la sede para confirmar los requisitos obligatorios.";
 
                 string nombreCompleto = $"{ciudadano.Nombre} {ciudadano.PrimerApellido} {ciudadano.SegundoApellido}".Trim();
                 string identificadorParaCorreo = !string.IsNullOrWhiteSpace(nombreCompleto) ? nombreCompleto : $"CURP: {ciudadano.Curp}";
 
-                await _emailService.EnviarCorreoConfirmacionAsync(correoDestino, identificadorParaCorreo, folio, solicitud.FechaHora, tramiteEntity.NombreTramite, tramiteEntity.Costo, nombreSede, requisitosTramite);
+                if (correoDestino.Length > 0) await _emailService.EnviarCorreoConfirmacionAsync(correoDestino, identificadorParaCorreo, folio, solicitud.FechaHora, tramiteEntity.NombreTramite, tramiteEntity.Costo, nombreSede, requisitosTramite);
 
                 return Ok(new { mensaje = "Cita agendada con éxito", folio = folio });
             }
@@ -439,8 +455,8 @@ namespace RegistroCivilAPI.Controllers
 
             string nombreCompleto = $"{cita.IdCiudadanoNavigation.Nombre} {cita.IdCiudadanoNavigation.PrimerApellido} {cita.IdCiudadanoNavigation.SegundoApellido}".Trim();
             string identificadorParaCorreo = !string.IsNullOrWhiteSpace(nombreCompleto) ? nombreCompleto : $"CURP: {cita.IdCiudadanoNavigation.Curp}";
-            await _emailService.EnviarCorreoCancelacionAsync(
-                cita.IdCiudadanoNavigation.Correo,
+            if (!string.IsNullOrWhiteSpace((cita.CorreoCita ?? cita.IdCiudadanoNavigation.Correo))) await _emailService.EnviarCorreoCancelacionAsync(
+                (cita.CorreoCita ?? cita.IdCiudadanoNavigation.Correo),
                 identificadorParaCorreo,
                 cita.IdCita,
                 cita.FechaHoraInicio,
@@ -549,7 +565,7 @@ namespace RegistroCivilAPI.Controllers
                     return Conflict(new { mensaje = "Este teléfono ya tiene una cita activa en ese día y horario, aunque sea para otro trámite o sede." });
                 }
 
-                string correoReagendarNorm = SeguridadValidacionHelper.NormalizarCorreo(cita.IdCiudadanoNavigation.Correo);
+                string correoReagendarNorm = SeguridadValidacionHelper.NormalizarCorreo((cita.CorreoCita ?? cita.IdCiudadanoNavigation.Correo));
                 if (!string.IsNullOrEmpty(correoReagendarNorm))
                 {
                     var correosEnNuevoHorario = await _context.Citas
@@ -558,8 +574,8 @@ namespace RegistroCivilAPI.Controllers
                             c.FechaHoraInicio >= inicioDiaNuevo && c.FechaHoraInicio < finDiaNuevo &&
                             c.FechaHoraInicio < nuevaFechaFin && c.FechaHoraFin > dto.NuevaFechaHora &&
                             SeguridadValidacionHelper.EstatusActivos.Contains(c.Estatus) &&
-                            c.IdCiudadanoNavigation.Correo != null)
-                        .Select(c => c.IdCiudadanoNavigation.Correo!)
+                            (c.CorreoCita ?? c.IdCiudadanoNavigation.Correo) != null)
+                        .Select(c => (c.CorreoCita ?? c.IdCiudadanoNavigation.Correo)!)
                         .ToListAsync();
 
                     if (correosEnNuevoHorario.Any(m => SeguridadValidacionHelper.NormalizarCorreo(m) == correoReagendarNorm))
@@ -591,14 +607,14 @@ namespace RegistroCivilAPI.Controllers
             string nombreCompleto = $"{cita.IdCiudadanoNavigation.Nombre} {cita.IdCiudadanoNavigation.PrimerApellido} {cita.IdCiudadanoNavigation.SegundoApellido}".Trim();
             string identificadorParaCorreo = !string.IsNullOrWhiteSpace(nombreCompleto) ? nombreCompleto : $"CURP: {cita.IdCiudadanoNavigation.Curp}";
 
-            await _emailService.EnviarCorreoConfirmacionAsync(cita.IdCiudadanoNavigation.Correo, identificadorParaCorreo, folio, dto.NuevaFechaHora, cita.IdTramiteNavigation.NombreTramite, cita.IdTramiteNavigation.Costo, cita.IdSedeNavigation.Nombre, cita.IdTramiteNavigation.Requisitos, true);
+            if (!string.IsNullOrWhiteSpace((cita.CorreoCita ?? cita.IdCiudadanoNavigation.Correo))) await _emailService.EnviarCorreoConfirmacionAsync((cita.CorreoCita ?? cita.IdCiudadanoNavigation.Correo), identificadorParaCorreo, folio, dto.NuevaFechaHora, cita.IdTramiteNavigation.NombreTramite, cita.IdTramiteNavigation.Costo, cita.IdSedeNavigation.Nombre, cita.IdTramiteNavigation.Requisitos, true);
 
             return Ok(new { mensaje = "Cita reagendada con éxito." });
         }
 
         [HttpGet("PorSede/{idSede}")]
-        [Authorize(Roles = "Super Administrador,Administrador,Ventanilla,Empleado Ventanilla,Informes")]
-        public async Task<ActionResult> ObtenerCitasPorSede(int idSede, [FromQuery] string? fecha = null, [FromQuery] string? busqueda = null, [FromQuery] int pagina = 1, [FromQuery] int registrosPorPagina = 50)
+        [Authorize(Roles = "Super Administrador,Administrador,Ventanilla,Empleado Ventanilla,Informes,Informes-Agendador")]
+        public async Task<ActionResult> ObtenerCitasPorSede(int idSede, string? estatus = null, DateTime? desde = null, DateTime? hasta = null, string? tramite = null, bool pendientes = false, [FromQuery] string? fecha = null, [FromQuery] string? busqueda = null, [FromQuery] int pagina = 1, [FromQuery] int registrosPorPagina = 50)
         {
             var userSedeClaim = User.FindFirst("SedeId")?.Value;
             var userRole = User.FindFirst(ClaimTypes.Role)?.Value;
@@ -611,21 +627,23 @@ namespace RegistroCivilAPI.Controllers
             var query = _context.Citas.Include(c => c.IdCiudadanoNavigation).Include(c => c.IdTramiteNavigation).AsQueryable();
             if (idSede > 0) query = query.Where(c => c.IdSede == idSede);
 
-            if (!string.IsNullOrWhiteSpace(busqueda))
+            foreach (var palabra in (busqueda ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
             {
-                busqueda = busqueda.ToLower();
-                query = query.Where(c => c.IdCita.ToLower().Contains(busqueda) || c.IdCiudadanoNavigation.Curp.ToLower().Contains(busqueda) || c.IdCiudadanoNavigation.Nombre.ToLower().Contains(busqueda) || c.IdCiudadanoNavigation.PrimerApellido.ToLower().Contains(busqueda));
+                query = query.Where(c => c.IdCita.Contains(palabra) || c.IdCiudadanoNavigation.Curp.Contains(palabra) ||
+                    EF.Functions.Collate((c.IdCiudadanoNavigation.Nombre ?? "") + " " +
+                        (c.IdCiudadanoNavigation.PrimerApellido ?? "") + " " +
+                        (c.IdCiudadanoNavigation.SegundoApellido ?? ""), "Latin1_General_CI_AI").Contains(palabra));
             }
-            else
-            {
-                DateTime fechaFiltro = DateTime.Today;
-                if (!string.IsNullOrEmpty(fecha) && DateTime.TryParse(fecha, out DateTime parsedDate)) fechaFiltro = parsedDate.Date;
-                DateTime ahoraMexico = DateTime.UtcNow.AddHours(-6);
-                query = query.Where(c =>
-                    (c.FechaHoraInicio.Year == fechaFiltro.Year && c.FechaHoraInicio.Month == fechaFiltro.Month && c.FechaHoraInicio.Day == fechaFiltro.Day) ||
-                    (c.Estatus == "PRESENCIAL_PENDIENTE" && c.FechaLimiteResolucionInhabil > ahoraMexico));
-            }
+            var ahora = DateTime.UtcNow.AddHours(-6);
+            if (!string.IsNullOrEmpty(estatus)) query = query.Where(c => c.Estatus == estatus);
+            if (!desde.HasValue && !hasta.HasValue && DateTime.TryParse(fecha, out var dia)) desde = hasta = dia.Date;
+            if (desde > hasta) return BadRequest(new { mensaje = "El inicio debe ser anterior o igual al fin." });
+            var fin = hasta?.Date.AddDays(1);
+            if (desde.HasValue) query = query.Where(x => x.FechaHoraInicio >= desde.Value.Date || (pendientes && x.Estatus == "PRESENCIAL_PENDIENTE" && x.FechaLimiteResolucionInhabil > ahora));
+            if (fin.HasValue) query = query.Where(x => x.FechaHoraInicio < fin.Value || (pendientes && x.Estatus == "PRESENCIAL_PENDIENTE" && x.FechaLimiteResolucionInhabil > ahora));
 
+            var tramites = await query.Select(c => c.IdTramiteNavigation.NombreTramite).Distinct().OrderBy(t => t).ToListAsync();
+            if (!string.IsNullOrWhiteSpace(tramite)) query = query.Where(c => c.IdTramiteNavigation.NombreTramite == tramite);
             bool isSuperAdmin = userRole == "Super Administrador";
 
             int totalRegistros = await query.CountAsync();
@@ -658,12 +676,12 @@ namespace RegistroCivilAPI.Controllers
                 totalRegistros = totalRegistros,
                 totalPaginas = totalPaginas,
                 paginaActual = pagina,
-                datos = citas
+                tramites, datos = citas
             });
         }
 
         [HttpPut("{folio}/actualizarEstatus")]
-        [Authorize(Roles = "Super Administrador,Administrador,Ventanilla,Empleado Ventanilla,Informes")]
+        [Authorize(Roles = "Super Administrador,Administrador,Ventanilla,Empleado Ventanilla,Informes,Informes-Agendador")]
         public async Task<ActionResult> ActualizarEstatus(string folio, [FromBody] CambioEstatusDTO dto)
         {
             var cita = await _context.Citas.FirstOrDefaultAsync(c => c.IdCita == folio);
@@ -675,9 +693,9 @@ namespace RegistroCivilAPI.Controllers
 
             if (string.IsNullOrEmpty(usernameClaim)) return Unauthorized(new { mensaje = "Token inválido." });
             if (userRole == "Dirección") return Forbid();
-            if (userRole == "Informes" && !string.Equals(dto.NuevoEstatus, "CONFIRMADA", StringComparison.OrdinalIgnoreCase))
+            if ((userRole == "Informes" || userRole == "Informes-Agendador") && !string.Equals(dto.NuevoEstatus, "CONFIRMADA", StringComparison.OrdinalIgnoreCase))
                 return StatusCode(403, new { mensaje = "El rol Informes solo puede confirmar citas." });
-            if (string.Equals(dto.NuevoEstatus, "CONFIRMADA", StringComparison.OrdinalIgnoreCase) && userRole != "Informes")
+            if (string.Equals(dto.NuevoEstatus, "CONFIRMADA", StringComparison.OrdinalIgnoreCase) && userRole != "Informes" && userRole != "Informes-Agendador")
                 return StatusCode(403, new { mensaje = "Solo el personal de Informes puede confirmar la llegada del ciudadano." });
             if (userRole != "Super Administrador" && userSedeClaim != cita.IdSede.ToString()) return StatusCode(403, new { mensaje = "Acceso denegado. Esta cita pertenece a otra sede." });
 
@@ -722,6 +740,12 @@ namespace RegistroCivilAPI.Controllers
             return Ok(new { mensaje = $"La cita se ha marcado como {nuevoEstatus} correctamente." });
         }
 
+        private static string CompactarEspaciosNombre(string nombre)
+        {
+            var sinEspaciosInvisibles = nombre.Replace("\u200B", "").Replace("\uFEFF", "");
+            return string.Join(" ", sinEspaciosInvisibles.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        }
+
         private static bool NombreCoincide(Ciudadano ciudadano, string? nombreCapturado)
         {
             if (ciudadano == null || string.IsNullOrWhiteSpace(nombreCapturado)) return false;
@@ -732,9 +756,8 @@ namespace RegistroCivilAPI.Controllers
                 var caracteres = descompuesto
                     .Where(c => System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.NonSpacingMark)
                     .ToArray();
-                return string.Join(" ", new string(caracteres).Normalize(System.Text.NormalizationForm.FormC)
-                    .ToUpperInvariant()
-                    .Split(' ', StringSplitOptions.RemoveEmptyEntries));
+                return CompactarEspaciosNombre(new string(caracteres).Normalize(System.Text.NormalizationForm.FormC)
+                    .ToUpperInvariant());
             }
 
             string nombreRegistrado = $"{ciudadano.Nombre} {ciudadano.PrimerApellido} {ciudadano.SegundoApellido}";
@@ -775,7 +798,8 @@ namespace RegistroCivilAPI.Controllers
     {
         public string Curp { get; set; }
         public string Nombre { get; set; }
-        public string Correo { get; set; }
+        public bool Asistida { get; set; }
+        public string? Correo { get; set; }
         public string Telefono { get; set; }
         public string MunicipioRegistro { get; set; }
         public string EstadoRegistro { get; set; }

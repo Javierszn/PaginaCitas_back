@@ -24,7 +24,7 @@ namespace RegistroCivilAPI.Controllers
 
 
         [HttpGet]
-        public async Task<ActionResult> ObtenerBitacora([FromQuery] string? fecha = null, [FromQuery] string? busqueda = null, [FromQuery] int pagina = 1, [FromQuery] int registrosPorPagina = 50, [FromQuery] int? idSede = null)
+        public async Task<ActionResult> ObtenerBitacora(string? accion = null, DateTime? desde = null, DateTime? hasta = null, [FromQuery] string? fecha = null, [FromQuery] string? busqueda = null, [FromQuery] int pagina = 1, [FromQuery] int registrosPorPagina = 50, [FromQuery] int? idSede = null)
         {
             var query = _context.BitacoraAuditoria
                 .Include(b => b.IdUsuarioInternoNavigation)
@@ -41,28 +41,23 @@ namespace RegistroCivilAPI.Controllers
 
             if (!string.IsNullOrWhiteSpace(busqueda))
             {
-                busqueda = busqueda.ToLower(); 
+                busqueda = busqueda.Trim().ToLowerInvariant();
+                var patron = "%" + busqueda.Replace("[", "[[]").Replace("%", "[%]").Replace("_", "[_]") + "%";
 
-                query = query.Where(b => b.IdUsuarioInternoNavigation.NombreCompleto.ToLower().Contains(busqueda) ||
+                query = query.Where(b => EF.Functions.Collate(b.IdUsuarioInternoNavigation.NombreCompleto, "Latin1_General_CI_AI").Contains(busqueda) || b.IdUsuarioInternoNavigation.Username.Contains(busqueda) ||
                                          b.TablaAfectada.ToLower().Contains(busqueda) ||
                                          b.AccionRealizada.ToLower().Contains(busqueda) ||
                                          b.RegistroId.ToLower().Contains(busqueda) ||
-                                         (b.ValorAnterior != null && b.ValorAnterior.ToLower().Contains(busqueda)) ||
-                                         (b.ValorNuevo != null && b.ValorNuevo.ToLower().Contains(busqueda)));
+                                         (b.ValorAnterior != null && EF.Functions.Like(b.ValorAnterior, patron)) ||
+                                         (b.ValorNuevo != null && EF.Functions.Like(b.ValorNuevo, patron)));
             }
-            else
-            {
-                if (!string.IsNullOrEmpty(fecha) && DateTime.TryParse(fecha, out DateTime parsedDate))
-                {
-                    var fechaFiltro = parsedDate.Date; 
-                    query = query.Where(b => b.FechaCambio.HasValue &&
-                                             b.FechaCambio.Value.Year == fechaFiltro.Year &&
-                                             b.FechaCambio.Value.Month == fechaFiltro.Month &&
-                                             b.FechaCambio.Value.Day == fechaFiltro.Day); 
-                }
-            }
+            if (!string.IsNullOrEmpty(accion)) query = query.Where(b => b.AccionRealizada == accion);
+            if (!desde.HasValue && !hasta.HasValue && DateTime.TryParse(fecha, out var dia)) desde = hasta = dia.Date;
+            if (desde > hasta) return BadRequest(new { mensaje = "El inicio debe ser anterior o igual al fin." });
+            var fin = hasta?.Date.AddDays(1);
+            if (desde.HasValue) query = query.Where(x => x.FechaCambio >= desde.Value.Date);
+            if (fin.HasValue) query = query.Where(x => x.FechaCambio < fin.Value);
 
-           
             int totalRegistros = await query.CountAsync();
 
             

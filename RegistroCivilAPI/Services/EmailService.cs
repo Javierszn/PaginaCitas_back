@@ -13,6 +13,8 @@ namespace RegistroCivilAPI.Services
 {
     public interface IEmailService
     {
+        Task<bool> EnviarAvisoPeticionAsync(string correoDestino, string nombre,
+            string usuarioSolicitante, string? nombreSolicitante, string tipo, string descripcion);
         Task<bool> EnviarCorreoRecuperacionAsync(string correoDestino, string nombre, string username, string passwordTemporal);
         Task EnviarCorreoConfirmacionAsync(
             string? correoDestino,
@@ -45,6 +47,14 @@ namespace RegistroCivilAPI.Services
 
     public class EmailService : IEmailService
     {
+        private const string EncabezadoInstitucional = """
+            <div style="text-align:center;background:#fff;margin:0 0 16px">
+              <img src="https://registrocivil-citas.slp.gob.mx/images/logo-header-registro-civil.jpeg"
+                   alt="Gobierno de San Luis Potosí · Registro Civil" width="540"
+                   style="display:block;width:100%;max-width:540px;height:auto;margin:0 auto">
+            </div>
+            """;
+
         private readonly IConfiguration _config;
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly ILogger<EmailService> _logger;
@@ -62,48 +72,71 @@ namespace RegistroCivilAPI.Services
         public async Task<bool> EnviarCorreoRecuperacionAsync(string correoDestino, string nombre, string username, string passwordTemporal)
         {
             if (string.IsNullOrWhiteSpace(correoDestino) || string.IsNullOrWhiteSpace(passwordTemporal)) return false;
+            string nombreHtml = WebUtility.HtmlEncode(nombre);
+            string usernameHtml = WebUtility.HtmlEncode(username);
+            string passwordHtml = WebUtility.HtmlEncode(passwordTemporal);
+            string html = $@"<div style='font-family:Arial,sans-serif;color:#333;max-width:560px;margin:auto;padding:28px;border:1px solid #ddd;border-radius:8px'>
+                {EncabezadoInstitucional}
+                <h2 style='color:#055A1C'>Restablecimiento de contraseña</h2>
+                <p>Hola {nombreHtml},</p><p>El administrador restableció la contraseña de la cuenta <b>{usernameHtml}</b>.</p>
+                <p>Contraseña temporal: <b style='font-size:18px'>{passwordHtml}</b></p>
+                <p>Al iniciar sesión deberá crear una contraseña personal nueva. Si no solicitó este cambio, contacte al administrador.</p></div>";
+            return await EnviarCorreoInternoAsync(correoDestino, nombre, "Contraseña temporal de acceso", html);
+        }
+
+        public Task<bool> EnviarAvisoPeticionAsync(string correoDestino, string nombre,
+            string usuarioSolicitante, string? nombreSolicitante, string tipo, string descripcion)
+        {
+            string mensaje = string.IsNullOrWhiteSpace(descripcion) ? "Sin descripción." : descripcion;
+            string mensajeHtml = WebUtility.HtmlEncode(mensaje).Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "<br>");
+            string nombreHtml = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(nombreSolicitante) ? "Sin nombre registrado" : nombreSolicitante);
+            string html = $@"<div style='font-family:Arial,sans-serif;color:#333;max-width:560px;margin:auto;padding:28px;border:1px solid #ddd;border-radius:8px'>
+                {EncabezadoInstitucional}
+                <h2 style='color:#055A1C'>Nueva petición de soporte</h2>
+                <p>Hola {WebUtility.HtmlEncode(nombre)},</p>
+                <p><b>Nombre:</b> {nombreHtml}<br>
+                   <b>Usuario o identificador:</b> {WebUtility.HtmlEncode(usuarioSolicitante)}<br>
+                   <b>Tipo de petición:</b> {WebUtility.HtmlEncode(tipo)}</p>
+                <div style='padding:14px 16px;border-left:4px solid #055A1C;background-color:#f5f8f5;overflow-wrap:anywhere'>
+                  <b>Descripción</b><p style='margin:8px 0 0'>{mensajeHtml}</p>
+                </div>
+                <p>Ingrese al portal de Citas del Registro Civil y abra el Centro de Soporte para atender la petición.</p>
+                </div>";
+            return EnviarCorreoInternoAsync(correoDestino, nombre, "Nueva petición de soporte · Registro Civil", html);
+        }
+
+        private async Task<bool> EnviarCorreoInternoAsync(string correoDestino, string nombre, string asunto, string html)
+        {
             string apiKey = _config["EmailSettings:ApiKey"] ?? _config["EmailSettings:PasswordApp"] ?? string.Empty;
             string correoOrigen = _config["EmailSettings:Correo"] ?? string.Empty;
             if (string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(correoOrigen))
             {
-                _logger?.LogError("No se envió la recuperación: falta configurar EmailSettings:ApiKey y EmailSettings:Correo.");
+                _logger?.LogError("Falta configurar el remitente o la clave de Brevo para los correos internos.");
                 return false;
             }
 
             try
             {
-                string nombreHtml = WebUtility.HtmlEncode(nombre);
-                string usernameHtml = WebUtility.HtmlEncode(username);
-                string passwordHtml = WebUtility.HtmlEncode(passwordTemporal);
-                string html = $@"<div style='font-family:Arial,sans-serif;color:#333;max-width:560px;margin:auto;padding:28px;border:1px solid #ddd;border-radius:8px'>
-                    <h2 style='color:#055A1C'>Restablecimiento de contraseña</h2>
-                    <p>Hola {nombreHtml},</p><p>El administrador restableció la contraseña de la cuenta <b>{usernameHtml}</b>.</p>
-                    <p>Contraseña temporal: <b style='font-size:18px'>{passwordHtml}</b></p>
-                    <p>Al iniciar sesión deberá crear una contraseña personal nueva. Si no solicitó este cambio, contacte al administrador.</p></div>";
                 using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.brevo.com/v3/smtp/email");
                 request.Headers.Add("api-key", apiKey);
                 request.Content = new StringContent(JsonSerializer.Serialize(new
                 {
                     sender = new { name = "Registro Civil Citas SLP", email = correoOrigen },
                     to = new[] { new { email = correoDestino.Trim(), name = nombre } },
-                    subject = "Contraseña temporal de acceso",
+                    subject = asunto,
                     htmlContent = html
                 }), Encoding.UTF8, "application/json");
                 using var client = _httpClientFactory != null ? _httpClientFactory.CreateClient() : new HttpClient();
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                 using var response = await client.SendAsync(request, cts.Token);
-                if (!response.IsSuccessStatusCode)
-                {
-                    var detail = await response.Content.ReadAsStringAsync();
-                    _logger?.LogError("Brevo rechazó el correo de recuperación. Código: {Status}. Detalle: {Detalle}", (int)response.StatusCode, detail);
-                    return false;
-                }
-                _logger?.LogInformation("Correo de recuperación enviado a {Destino}.", correoDestino);
-                return true;
+                if (response.IsSuccessStatusCode) return true;
+
+                _logger?.LogError("Brevo rechazó el correo interno. Código: {Status}", (int)response.StatusCode);
+                return false;
             }
             catch (Exception ex)
             {
-                _logger?.LogError(ex, "Error al enviar el correo de recuperación.");
+                _logger?.LogError(ex, "Error al enviar un correo interno.");
                 return false;
             }
         }
@@ -173,9 +206,7 @@ namespace RegistroCivilAPI.Services
 
                 string mensajeHtml = $@"
                 <div style='font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto; border: 1px solid #ddd; border-radius: 8px; overflow: hidden;'>
-                    <div style='text-align: center; background-color: #ffffff; padding: 0;'>
-                        <img src='http://201.144.103.221/citas/images/Sin_titulo.png' alt='Gobierno del Estado SLP' style='width: 100%; height: auto;' />
-                    </div>
+                    {EncabezadoInstitucional}
                     <div style='padding: 30px 20px;'>
                         <h2 style='color: #055A1C; text-align: center; margin-top: 0;'>{tituloPrincipal}</h2>
                         <p style='font-size: 15px; margin-top: 20px;'>Estimado/a <b>{identificadorHtml}</b>,</p>
@@ -273,6 +304,7 @@ namespace RegistroCivilAPI.Services
                 string fechaHtml = WebUtility.HtmlEncode(horaCitaMexico.ToString("dd/MM/yyyy HH:mm"));
                 string mensajeHtml = $@"
                 <div style='font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto; border: 1px solid #ddd; border-radius: 8px; padding: 30px 20px;'>
+                    {EncabezadoInstitucional}
                     <h2 style='color: #055A1C; text-align: center;'>Cita cancelada</h2>
                     <p>Estimado/a <b>{identificadorHtml}</b>,</p>
                     <p>Le confirmamos que su cita fue cancelada y el horario quedó liberado.</p>
@@ -348,6 +380,7 @@ namespace RegistroCivilAPI.Services
                 string limiteHtml = WebUtility.HtmlEncode(fechaLimite.ToString("dd/MM/yyyy"));
                 string mensajeHtml = $@"
                 <div style='font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto; border: 1px solid #ddd; border-radius: 8px; padding: 30px 20px;'>
+                    {EncabezadoInstitucional}
                     <h2 style='color: #055A1C; text-align: center;'>Aviso importante sobre su cita</h2>
                     <p>Estimado/a <b>{nombreHtml}</b>,</p>
                     <p>Por el cierre de la sede en la fecha de su cita, su cita fue cancelada administrativamente. Esta cancelación no genera sanción.</p>

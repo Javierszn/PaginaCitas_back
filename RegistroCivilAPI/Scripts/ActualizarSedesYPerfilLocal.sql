@@ -44,7 +44,7 @@ WHERE nombre LIKE '%Tamazunchale%';
 IF EXISTS (SELECT 1 FROM dbo.Sedes WHERE municipio = N'Rioverde' OR nombre LIKE '%Rioverde%')
 BEGIN
     UPDATE dbo.Sedes
-    SET nombre = N'Oficina Enlace Rioverde - Zona Sur',
+    SET nombre = N'Oficina Enlace Rioverde - Zona Media',
         municipio = N'Rioverde',
         direccion = N'Oficialía de Enlace Rioverde | Tel: sin teléfono',
         activa = 1
@@ -53,7 +53,7 @@ END
 ELSE
 BEGIN
     INSERT INTO dbo.Sedes (nombre, municipio, direccion, activa)
-    VALUES (N'Oficina Enlace Rioverde - Zona Sur', N'Rioverde', N'Oficialía de Enlace Rioverde | Tel: sin teléfono', 1);
+    VALUES (N'Oficina Enlace Rioverde - Zona Media', N'Rioverde', N'Oficialía de Enlace Rioverde | Tel: sin teléfono', 1);
 END;
 
 /* Rioverde se agregó después de materializar los trámites por sede.
@@ -61,7 +61,7 @@ END;
    sin duplicar categorías/trámites si este script se vuelve a ejecutar. */
 DECLARE @SedeRioverde int = (
     SELECT TOP (1) id_sede FROM dbo.Sedes
-    WHERE nombre = N'Oficina Enlace Rioverde - Zona Sur'
+    WHERE nombre = N'Oficina Enlace Rioverde - Zona Media'
     ORDER BY id_sede
 );
 DECLARE @SedePlantilla int = (
@@ -157,6 +157,6 @@ SELECT t.id_tramite, t.id_categoria, t.nombre_tramite, t.activo,
        t.hora_apertura, t.hora_cierre
 FROM dbo.Tramites AS t
 INNER JOIN dbo.Sedes AS s ON s.id_sede = t.id_sede
-WHERE s.nombre = N'Oficina Enlace Rioverde - Zona Sur'
+WHERE s.nombre = N'Oficina Enlace Rioverde - Zona Media'
 ORDER BY t.id_categoria, t.id_tramite;
 GO

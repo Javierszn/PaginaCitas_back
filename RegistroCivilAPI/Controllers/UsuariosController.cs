@@ -18,10 +18,12 @@ namespace RegistroCivilAPI.Controllers
     public class UsuariosController : ControllerBase
     {
         private readonly RegistroCivilCitasContext _context;
+        private readonly IEmailService _emailService;
 
-        public UsuariosController(RegistroCivilCitasContext context)
+        public UsuariosController(RegistroCivilCitasContext context, IEmailService emailService)
         {
             _context = context;
+            _emailService = emailService;
         }
 
         [HttpGet]
@@ -40,6 +42,7 @@ namespace RegistroCivilAPI.Controllers
                     u.Telefono,
                     u.Activo,
                     u.IdSede,
+                    u.IdRol,
                     Rol = u.IdRolNavigation.NombreRol,
                     Sede = u.IdSedeNavigation.Nombre
                 }).ToListAsync();
@@ -231,8 +234,13 @@ namespace RegistroCivilAPI.Controllers
             var usr = await _context.UsuariosInternos.FindAsync(id);
             if (usr == null) return NotFound(new { mensaje = "Usuario no encontrado." });
 
-            usr.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.Password);
             bool requiereCambioEnSiguienteIngreso = esSuperAdmin && idClaim != id;
+            if (requiereCambioEnSiguienteIngreso &&
+                (string.IsNullOrWhiteSpace(usr.Correo) || !MailAddress.TryCreate(usr.Correo, out _)))
+                return BadRequest(new { mensaje = "La cuenta no tiene un correo válido registrado. Actualice sus datos de contacto antes de restablecer la contraseña." });
+
+            await using var transaction = await _context.Database.BeginTransactionAsync();
+            usr.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.Password);
             usr.RequiereCambioPassword = requiereCambioEnSiguienteIngreso;
             string detalleBitacora = requiereCambioEnSiguienteIngreso
                 ? $"Contraseña temporal restablecida para {usr.Username}; nombre: {usr.NombreCompleto}. Se solicitará una contraseña personal al ingresar."
@@ -240,8 +248,19 @@ namespace RegistroCivilAPI.Controllers
             _context.BitacoraAuditoria.Add(await BitacoraHelper.CrearAsync(User, _context, "Usuarios_Internos", "UPDATE", id.ToString(), null, detalleBitacora));
 
             await _context.SaveChangesAsync();
+            if (requiereCambioEnSiguienteIngreso)
+            {
+                bool correoEnviado = await _emailService.EnviarCorreoRecuperacionAsync(
+                    usr.Correo!, usr.NombreCompleto, usr.Username, dto.Password);
+                if (!correoEnviado)
+                {
+                    await transaction.RollbackAsync();
+                    return StatusCode(502, new { mensaje = "No se pudo enviar el correo. No se cambió la contraseña. Verifique la configuración de correo e inténtelo de nuevo." });
+                }
+            }
+            await transaction.CommitAsync();
             return Ok(new { mensaje = requiereCambioEnSiguienteIngreso
-                ? "Contraseña temporal actualizada. El usuario deberá crear su contraseña personal al iniciar sesión."
+                ? "Contraseña temporal actualizada y enviada al correo registrado. El usuario deberá crear su contraseña personal al iniciar sesión."
                 : "Contraseña actualizada correctamente." });
         }
 
@@ -272,6 +291,42 @@ namespace RegistroCivilAPI.Controllers
             return Ok(new { mensaje = "Sede actualizada." });
         }
 
+        [HttpPut("{id}/rol")]
+        [Authorize(Roles = "Super Administrador")]
+        public async Task<ActionResult> CambiarRol(int id, [FromBody] CambiarRolDTO dto)
+        {
+            await using var transaction = await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            var usuario = await _context.UsuariosInternos.Include(u => u.IdRolNavigation)
+                .FirstOrDefaultAsync(u => u.IdUsuario == id);
+            if (usuario == null) return NotFound(new { mensaje = "Usuario no encontrado." });
+
+            var rolNuevo = await _context.Roles.AsNoTracking().FirstOrDefaultAsync(rol => rol.IdRol == dto.IdRol);
+            if (rolNuevo == null) return BadRequest(new { mensaje = "El rol seleccionado no existe." });
+            if (usuario.IdRol == rolNuevo.IdRol) return Ok(new { mensaje = "Este usuario ya tiene ese rol." });
+
+            string rolAnterior = usuario.IdRolNavigation.NombreRol;
+            if (rolAnterior == "Super Administrador" && usuario.Activo != false &&
+                !await _context.UsuariosInternos.AnyAsync(u => u.IdUsuario != id && u.Activo != false &&
+                    u.IdRolNavigation.NombreRol == "Super Administrador"))
+            {
+                return Conflict(new { mensaje = "Debe quedar al menos un Super Administrador activo." });
+            }
+
+            usuario.IdRol = rolNuevo.IdRol;
+            _context.BitacoraAuditoria.Add(await BitacoraHelper.CrearAsync(
+                User, _context, "Usuarios_Internos", "UPDATE", id.ToString(),
+                $"Usuario: {usuario.Username}; rol: {rolAnterior}",
+                $"Usuario: {usuario.Username}; rol: {rolNuevo.NombreRol}"));
+
+            await _context.SaveChangesAsync();
+            var horaMexico = DateTime.UtcNow.AddHours(-6);
+            await _context.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE Registro_Accesos SET fecha_logout = {horaMexico} WHERE username = {usuario.Username} AND fecha_logout IS NULL");
+            await transaction.CommitAsync();
+
+            return Ok(new { mensaje = "Rol actualizado. El usuario debe volver a iniciar sesión para usar sus nuevos permisos." });
+        }
+
         [HttpGet("Soporte")]
         [Authorize]  
         public async Task<ActionResult> GetUsuariosSoporte()
@@ -283,7 +338,7 @@ namespace RegistroCivilAPI.Controllers
         }
         [HttpGet("Accesos")]
         [Authorize(Roles = "Super Administrador")]
-        public async Task<ActionResult> GetAccesos([FromQuery] int page = 1, [FromQuery] int pageSize = 10, [FromQuery] string? fecha = null, [FromQuery] string? busqueda = null, [FromQuery] int? idSede = null)
+        public async Task<ActionResult> GetAccesos([FromQuery] int page = 1, [FromQuery] int pageSize = 10, string? estado = null, DateTime? desde = null, DateTime? hasta = null, [FromQuery] string? fecha = null, [FromQuery] string? busqueda = null, [FromQuery] int? idSede = null)
         {
             DateTime horaMexico = DateTime.UtcNow.AddHours(-6);
             await _context.Database.ExecuteSqlRawAsync(
@@ -313,15 +368,19 @@ namespace RegistroCivilAPI.Controllers
 
             if (!string.IsNullOrWhiteSpace(busqueda))
             {
-                query = query.Where(a => a.Username.ToLower().Contains(busqueda.ToLower()) || a.IdAcceso.ToString() == busqueda);
+                var nombres = _context.UsuariosInternos.Where(u => EF.Functions.Collate(u.NombreCompleto, "Latin1_General_CI_AI").Contains(busqueda.Trim())).Select(u => u.Username);
+                query = query.Where(a => nombres.Contains(a.Username) || a.Username.ToLower().Contains(busqueda.ToLower()) || a.IdAcceso.ToString() == busqueda);
             }
-            else if (!string.IsNullOrWhiteSpace(fecha) && System.DateTime.TryParse(fecha, out System.DateTime parsedDate))
-            {
-                query = query.Where(a => a.FechaLogin.HasValue && a.FechaLogin.Value.Date == parsedDate.Date);
-            }
+            if (estado == "abierta") query = query.Where(a => a.FechaLogout == null);
+            if (estado == "cerrada") query = query.Where(a => a.FechaLogout != null);
+            if (!desde.HasValue && !hasta.HasValue && DateTime.TryParse(fecha, out var dia)) desde = hasta = dia.Date;
+            if (desde > hasta) return BadRequest(new { mensaje = "El inicio debe ser anterior o igual al fin." });
+            var fin = hasta?.Date.AddDays(1);
+            if (desde.HasValue) query = query.Where(x => x.FechaLogin >= desde.Value.Date);
+            if (fin.HasValue) query = query.Where(x => x.FechaLogin < fin.Value);
 
             int total = await query.CountAsync();
-            var accesos = await query.OrderByDescending(a => a.FechaLogin)
+            var accesos = await query.OrderByDescending(a => a.FechaLogin).ThenByDescending(a => a.IdAcceso)
                                      .Skip((page - 1) * pageSize)
                                      .Take(pageSize)
                                      .ToListAsync();
@@ -366,6 +425,8 @@ namespace RegistroCivilAPI.Controllers
     }
 
    
+
+    public record CambiarRolDTO(int IdRol);
 
     public class NuevoUsuarioDTO
     {

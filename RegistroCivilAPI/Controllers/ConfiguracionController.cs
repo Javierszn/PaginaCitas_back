@@ -116,8 +116,10 @@ namespace RegistroCivilAPI.Controllers
                         ? nombreCompleto
                         : $"CURP: {cita.IdCiudadanoNavigation.Curp}";
 
+                    var correo = cita.CorreoCita ?? cita.IdCiudadanoNavigation.Correo;
+                    if (string.IsNullOrWhiteSpace(correo)) continue;
                     await _emailService.EnviarAvisoCierreInhabilAsync(
-                        cita.IdCiudadanoNavigation.Correo,
+                        correo,
                         identificador,
                         cita.IdCita,
                         cita.FechaHoraInicio,

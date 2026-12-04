@@ -114,7 +114,7 @@ IF @CoincidenciasPlantilla <> 1
     IF @SedeRioverde IS NULL
     BEGIN
         INSERT dbo.Sedes (nombre, municipio, direccion, activa)
-        VALUES (N'Oficina Enlace Rioverde - Zona Sur', N'Rioverde',
+        VALUES (N'Oficina Enlace Rioverde - Zona Media', N'Rioverde',
                 N'Oficialía de Enlace Rioverde | Tel: sin teléfono', 1);
 
         SET @SedeRioverde = CONVERT(int, SCOPE_IDENTITY());
@@ -122,7 +122,7 @@ IF @CoincidenciasPlantilla <> 1
     ELSE
     BEGIN
         UPDATE dbo.Sedes
-        SET nombre = N'Oficina Enlace Rioverde - Zona Sur',
+        SET nombre = N'Oficina Enlace Rioverde - Zona Media',
             municipio = N'Rioverde',
             direccion = N'Oficialía de Enlace Rioverde | Tel: sin teléfono',
             activa = 1

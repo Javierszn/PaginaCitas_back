@@ -11,6 +11,7 @@ using RegistroCivilAPI.Models;
 using RegistroCivilAPI.Services;
 using System;
 using System.Text;
+using System.Security.Claims;
 using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -83,6 +84,29 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     {
         options.RequireHttpsMetadata = false;
         options.SaveToken = true;
+        options.Events = new JwtBearerEvents
+        {
+            OnTokenValidated = async context =>
+            {
+                var claims = context.Principal;
+                var username = claims?.FindFirst(ClaimTypes.Name)?.Value;
+                var rol = claims?.FindFirst(ClaimTypes.Role)?.Value;
+                if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(rol) ||
+                    !int.TryParse(claims?.FindFirst("AccesoId")?.Value, out int idAcceso))
+                {
+                    context.Fail("Sesión inválida.");
+                    return;
+                }
+
+                var db = context.HttpContext.RequestServices.GetRequiredService<RegistroCivilCitasContext>();
+                bool activa = await db.RegistroAccesos
+                    .Where(a => a.IdAcceso == idAcceso && a.Username == username && a.FechaLogout == null)
+                    .AnyAsync(a => db.UsuariosInternos.Any(u => u.Username == a.Username &&
+                        u.Activo != false && u.IdRolNavigation.NombreRol == rol), context.HttpContext.RequestAborted);
+
+                if (!activa) context.Fail("La sesión terminó. Vuelve a iniciar sesión.");
+            }
+        };
         options.TokenValidationParameters = new TokenValidationParameters
         {
             ValidateIssuerSigningKey = true,

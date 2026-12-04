@@ -19,6 +19,8 @@ namespace RegistroCivilAPI.Controllers
     [ApiController]
     public class AuthController : ControllerBase
     {
+        private const int MaxIntentosFallidos = 5;
+        private static readonly TimeSpan Pausa = TimeSpan.FromMinutes(5);
         private readonly RegistroCivilCitasContext _context;
         private readonly IConfiguration _config;
 
@@ -28,23 +30,35 @@ namespace RegistroCivilAPI.Controllers
             _config = config;
         }
 
+        private ActionResult Esperar(TimeSpan restante)
+        {
+            Response.Headers["Retry-After"] = ((int)Math.Ceiling(restante.TotalSeconds)).ToString();
+            int minutos = (int)Math.Ceiling(restante.TotalMinutes);
+            string espera = minutos == 1 ? "hasta un minuto" : $"{minutos} minutos";
+            return StatusCode(429, new { mensaje = $"Demasiados intentos fallidos. Espera {espera} antes de volver a intentar." });
+        }
+
         [HttpPost("login")]
         [EnableRateLimiting("Login")]
         public async Task<ActionResult> Login([FromBody] LoginDTO dto)
         {
-            var user = await _context.UsuariosInternos.Include(u => u.IdRolNavigation).Include(u => u.IdSedeNavigation)
-                .FirstOrDefaultAsync(u => u.Username == dto.Username);
+            await using var controlIntentos = await _context.Database.BeginTransactionAsync();
+            var user = await _context.UsuariosInternos
+                .FromSqlInterpolated($"SELECT * FROM dbo.Usuarios_Internos WITH (UPDLOCK) WHERE username = {dto.Username}")
+                .Include(u => u.IdRolNavigation).Include(u => u.IdSedeNavigation)
+                .FirstOrDefaultAsync();
 
             if (user == null) return Unauthorized(new { mensaje = "Usuario o contraseña incorrectos." });
             if (user.Activo == false) return Unauthorized(new { mensaje = "Usuario bloqueado." });
 
-            // ====================================================================
-            // ESCUDO 1: VERIFICAR SI LA CUENTA ESTÁ BLOQUEADA ANTES DE REVISAR CONTRASEÑAS
-            // ====================================================================
-            if (user.BloqueadoHasta.HasValue && user.BloqueadoHasta.Value > DateTime.Now)
+            var ahora = DateTime.Now;
+            if (user.BloqueadoHasta is DateTime hasta)
             {
-                var tiempoRestante = (int)(user.BloqueadoHasta.Value - DateTime.Now).TotalMinutes;
-                return StatusCode(403, new { mensaje = $"Por seguridad, la cuenta está bloqueada. Intente de nuevo en {tiempoRestante + 1} minutos." });
+                if (hasta > ahora)
+                    return Esperar(hasta - ahora);
+
+                user.IntentosFallidos = 0;
+                user.BloqueadoHasta = null;
             }
 
             bool isPasswordValid = false;
@@ -60,28 +74,20 @@ namespace RegistroCivilAPI.Controllers
 
             if (!isPasswordValid)
             {
-                // ====================================================================
-                // ESCUDO 2: CONTABILIZAR EL ERROR Y BLOQUEAR SI LLEGA A 3
-                // ====================================================================
-                user.IntentosFallidos += 1;
-
-                if (user.IntentosFallidos >= 3)
-                {
-                    user.BloqueadoHasta = DateTime.Now.AddMinutes(15);
-                    await _context.SaveChangesAsync();
-                    return StatusCode(403, new { mensaje = "Cuenta bloqueada temporalmente por exceso de intentos fallidos (15 min)." });
-                }
+                user.IntentosFallidos++;
+                bool pausaActiva = user.IntentosFallidos >= MaxIntentosFallidos;
+                if (pausaActiva) user.BloqueadoHasta = ahora.Add(Pausa);
 
                 await _context.SaveChangesAsync();
-                return Unauthorized(new { mensaje = $"Usuario o contraseña incorrectos. Te quedan {3 - user.IntentosFallidos} intento(s)." });
+                await controlIntentos.CommitAsync();
+                if (pausaActiva) return Esperar(Pausa);
+                return Unauthorized(new { mensaje = $"Usuario o contraseña incorrectos. Intentos restantes: {MaxIntentosFallidos - user.IntentosFallidos}." });
             }
 
-            // ====================================================================
-            // ESCUDO 3: SI EL LOGIN ES EXITOSO, REINICIAMOS LOS CONTADORES A CERO
-            // ====================================================================
             user.IntentosFallidos = 0;
             user.BloqueadoHasta = null;
             await _context.SaveChangesAsync();
+            await controlIntentos.CommitAsync();
 
             // Cierra accesos anteriores abandonados y crea el acceso actual en una sola transacción.
             int idAcceso = 0;

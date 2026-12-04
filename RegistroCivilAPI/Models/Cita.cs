@@ -22,6 +22,10 @@ public partial class Cita
     [Timestamp]
     public byte[] RowVersion { get; set; }
 
+    // Vacío indica que la persona no proporcionó correo para esta cita.
+    [Column("correo_cita"), MaxLength(100)]
+    public string? CorreoCita { get; set; }
+
     [Column("ip_origen")]
     public string? IpOrigen { get; set; }
 

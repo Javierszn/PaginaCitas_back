@@ -29,7 +29,7 @@ public class IpsController : ControllerBase
         [FromQuery] int idSede = 0,
         [FromQuery] string? busquedaIp = null,
         [FromQuery] string vista = "sospechosas",
-        [FromQuery] int umbral = 2)
+        [FromQuery] int umbral = 2, DateTime? desde = null, DateTime? hasta = null)
     {
         await SeguridadValidacionHelper.EnsureIpsTableAsync(_context);
         await SeguridadValidacionHelper.ExpirarBloqueosIpAsync(_context);
@@ -49,6 +49,10 @@ public class IpsController : ControllerBase
         if (idSede > 0)
             citasQuery = citasQuery.Where(c => c.IdSede == idSede);
 
+        if (desde > hasta) return BadRequest(new { mensaje = "Rango de fechas inválido." });
+        var fin = hasta?.Date.AddDays(1);
+        if (desde.HasValue) citasQuery = citasQuery.Where(c => c.FechaHoraInicio >= desde.Value.Date);
+        if (fin.HasValue) citasQuery = citasQuery.Where(c => c.FechaHoraInicio < fin.Value);
         var citasRaw = await citasQuery
             .Select(c => new
             {
@@ -60,7 +64,7 @@ public class IpsController : ControllerBase
                 SedeNombre = c.IdSedeNavigation.Nombre,
                 Curp = c.IdCiudadanoNavigation.Curp,
                 Telefono = c.IdCiudadanoNavigation.Telefono,
-                Correo = c.IdCiudadanoNavigation.Correo,
+                Correo = c.CorreoCita ?? c.IdCiudadanoNavigation.Correo,
                 c.Navegador,
                 c.SistemaOperativo
             })
@@ -74,6 +78,7 @@ public class IpsController : ControllerBase
             .ToListAsync();
 
         var bloqueosFiltrados = bloqueosActivos
+            .Where(b => (!desde.HasValue || b.FechaBloqueo >= desde.Value.Date) && (!fin.HasValue || b.FechaBloqueo < fin.Value))
             .Where(b => idSede <= 0 || b.IdSede == null || b.IdSede == idSede)
             .Where(b => string.IsNullOrEmpty(filtroIp) || b.IpOrigen.Contains(filtroIp, StringComparison.OrdinalIgnoreCase))
             .Select(b => MapearBloqueo(b, ahora))
@@ -198,7 +203,7 @@ public class IpsController : ControllerBase
     }
 
     [HttpGet("Historial")]
-    public async Task<ActionResult> ObtenerHistorialIp([FromQuery] string ip, [FromQuery] int idSede = 0)
+    public async Task<ActionResult> ObtenerHistorialIp([FromQuery] string ip, [FromQuery] int idSede = 0, DateTime? desde = null, DateTime? hasta = null)
     {
         await SeguridadValidacionHelper.EnsureIpsTableAsync(_context);
         await SeguridadValidacionHelper.ExpirarBloqueosIpAsync(_context);
@@ -220,6 +225,9 @@ public class IpsController : ControllerBase
         if (idSede > 0)
             citasQuery = citasQuery.Where(c => c.IdSede == idSede);
 
+        var fin = hasta?.Date.AddDays(1);
+        if (desde.HasValue) citasQuery = citasQuery.Where(c => c.FechaHoraInicio >= desde.Value.Date);
+        if (fin.HasValue) citasQuery = citasQuery.Where(c => c.FechaHoraInicio < fin.Value);
         var citasRaw = await citasQuery
             .OrderByDescending(c => c.FechaHoraInicio)
             .ToListAsync();
@@ -232,7 +240,7 @@ public class IpsController : ControllerBase
             ciudadano = $"{c.IdCiudadanoNavigation.Nombre} {c.IdCiudadanoNavigation.PrimerApellido} {c.IdCiudadanoNavigation.SegundoApellido}".Trim(),
             curp = c.IdCiudadanoNavigation.Curp,
             telefono = c.IdCiudadanoNavigation.Telefono,
-            correo = c.IdCiudadanoNavigation.Correo,
+            correo = c.CorreoCita ?? c.IdCiudadanoNavigation.Correo,
             tramite = c.IdTramiteNavigation.NombreTramite,
             idSede = c.IdSede,
             sede = c.IdSedeNavigation.Nombre,
@@ -265,7 +273,7 @@ public class IpsController : ControllerBase
                 curpsDistintas = citas.Select(x => x.curp).Where(k => !string.IsNullOrWhiteSpace(k)).Distinct().Count()
             },
             bloqueoActivo = bloqueoActivo == null ? null : MapearBloqueo(bloqueoActivo, ahora),
-            historialBloqueos = historialBloqueos.Select(b => MapearBloqueo(b, ahora)).ToList(),
+            historialBloqueos = historialBloqueos.Where(b => (!desde.HasValue || b.FechaBloqueo >= desde.Value.Date) && (!fin.HasValue || b.FechaBloqueo < fin.Value)).Select(b => MapearBloqueo(b, ahora)).ToList(),
             citas
         });
     }

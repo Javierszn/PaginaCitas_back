@@ -32,6 +32,23 @@ namespace RegistroCivilAPI.Controllers
             _emailService = emailService;
         }
 
+        [HttpGet("PendientesSinLeer")]
+        [Authorize(Roles = "Super Administrador")]
+        public async Task<ActionResult<int>> GetPendientesSinLeer()
+        {
+            using var command = _context.Database.GetDbConnection().CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM Peticiones_Soporte WHERE estatus = 'PENDIENTE' AND (leido = 0 OR leido IS NULL)";
+            await _context.Database.OpenConnectionAsync();
+            try
+            {
+                return Ok(Convert.ToInt32(await command.ExecuteScalarAsync()));
+            }
+            finally
+            {
+                await _context.Database.CloseConnectionAsync();
+            }
+        }
+
         [HttpGet]
         [Authorize(Roles = "Super Administrador")]
         public async Task<ActionResult> GetPeticiones([FromQuery] int? idSede = null)
@@ -134,6 +151,7 @@ namespace RegistroCivilAPI.Controllers
 
             string username = dto.Username.Trim();
             string tipo = dto.Tipo.Trim();
+            string descripcion = dto.Descripcion?.Trim() ?? string.Empty;
             DateTime horaMexico = DateTime.UtcNow.AddHours(-6);
 
             if (string.Equals(tipo, "RECUPERAR CONTRASEÑA", StringComparison.OrdinalIgnoreCase))
@@ -144,20 +162,49 @@ namespace RegistroCivilAPI.Controllers
                 if (!usuarioExiste)
                     return Ok(new { mensaje = mensajeRecuperacion });
 
-                await _context.Database.ExecuteSqlRawAsync(
+                if (descripcion.Length == 0) descripcion = "Solicitud de recuperación de contraseña.";
+
+                int creadas = await _context.Database.ExecuteSqlRawAsync(
                     "INSERT INTO Peticiones_Soporte (username_solicitante, tipo_peticion, descripcion, fecha_solicitud) " +
                     "SELECT {0}, {1}, {2}, {3} WHERE NOT EXISTS (" +
-                    "SELECT 1 FROM Peticiones_Soporte WHERE username_solicitante = {0} AND tipo_peticion = {1} AND estatus = 'PENDIENTE')",
-                    username, tipo, string.IsNullOrWhiteSpace(dto.Descripcion) ? "Solicitud de recuperación de contraseña." : dto.Descripcion.Trim(), horaMexico);
+                    "SELECT 1 FROM Peticiones_Soporte WITH (UPDLOCK, HOLDLOCK) WHERE username_solicitante = {0} AND tipo_peticion = {1} AND estatus = 'PENDIENTE')",
+                    username, tipo, descripcion, horaMexico);
 
+                if (creadas > 0) await AvisarNuevaPeticionAsync(username, tipo, descripcion);
                 return Ok(new { mensaje = mensajeRecuperacion });
             }
 
             await _context.Database.ExecuteSqlRawAsync(
                 "INSERT INTO Peticiones_Soporte (username_solicitante, tipo_peticion, descripcion, fecha_solicitud) VALUES ({0}, {1}, {2}, {3})",
-                username, tipo, dto.Descripcion?.Trim() ?? string.Empty, horaMexico);
+                username, tipo, descripcion, horaMexico);
 
+            await AvisarNuevaPeticionAsync(username, tipo, descripcion);
             return Ok(new { mensaje = "Tu solicitud ha sido enviada al departamento de Sistemas. Pronto será atendida." });
+        }
+
+        private async Task AvisarNuevaPeticionAsync(string username, string tipo, string descripcion)
+        {
+            try
+            {
+                var admins = await _context.UsuariosInternos.AsNoTracking()
+                    .Where(u => u.Activo == true && u.Correo != null && u.IdRolNavigation.NombreRol == "Super Administrador")
+                    .Select(u => new { u.Correo, u.NombreCompleto }).ToListAsync();
+                if (admins.Count == 0) return;
+
+                string? nombreSolicitante = await _context.UsuariosInternos.AsNoTracking()
+                    .Where(u => u.Username == username)
+                    .Select(u => u.NombreCompleto).FirstOrDefaultAsync();
+                var avisos = admins
+                    .Where(u => MailAddress.TryCreate(u.Correo, out _))
+                    .DistinctBy(u => u.Correo!.Trim(), StringComparer.OrdinalIgnoreCase)
+                    .Select(u => _emailService.EnviarAvisoPeticionAsync(u.Correo!, u.NombreCompleto, username, nombreSolicitante, tipo, descripcion));
+                await Task.WhenAll(avisos);
+            }
+            catch (Exception ex)
+            {
+                // La petición ya está registrada y se puede atender desde el panel.
+                _logger.LogWarning(ex, "No se pudo notificar a los superadministradores de la nueva petición.");
+            }
         }
 
         [HttpPut("{id}/resolver")]
@@ -239,7 +286,7 @@ namespace RegistroCivilAPI.Controllers
                 return StatusCode(500, new { mensaje = "No se pudo resolver la petición por un error interno. Revisa los registros del servidor." });
             }
 
-            return Ok(new { mensaje = restablecePassword ? "Contraseña restablecida y enviada al correo registrado. El usuario deberá cambiarla al iniciar sesión." : "Petición marcada como resuelta y mensaje enviado al usuario." });
+            return Ok(new { mensaje = restablecePassword ? "Contraseña restablecida y enviada al correo registrado. El usuario deberá cambiarla al iniciar sesión." : "Petición resuelta. El solicitante puede consultar la respuesta en sus notificaciones del portal." });
         }
 
         [HttpPut("MarcarLeidasAdmin")]
